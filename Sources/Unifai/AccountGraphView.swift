@@ -26,6 +26,7 @@ struct AccountGraphView: View {
 
     let openWallet: (UUID) -> Void
     let editAccount: (ConnectedAccount) -> Void
+    let editPlan: (ConnectedAccount) -> Void
     let addAccount: () -> Void
 
     @State private var lens: AccountGraphLens = .byTag
@@ -36,6 +37,7 @@ struct AccountGraphView: View {
     @State private var showingNewTag = false
     @State private var newTagName = ""
     @State private var wiringAccount: ConnectedAccount?
+    @State private var showingBatchWire = false
     @State private var didInitializeSelection = false
     @Namespace private var lensNamespace
 
@@ -149,6 +151,10 @@ struct AccountGraphView: View {
             QuickWiringPopover(account: account) { wiringAccount = nil }
                 .environmentObject(store)
         }
+        .sheet(isPresented: $showingBatchWire) {
+            BatchWireSheet()
+                .environmentObject(store)
+        }
     }
 
     // MARK: - Top Controls
@@ -188,6 +194,25 @@ struct AccountGraphView: View {
 
             // Left & right utility capsules
             HStack(spacing: 8) {
+                if graph.summary.unwiredCount > 0 {
+                    Button { showingBatchWire = true } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "bolt.horizontal.circle.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(colorScheme == .dark ? Palette.lime : Palette.accent)
+                            Text("Wire \(graph.summary.unwiredCount) account\(graph.summary.unwiredCount == 1 ? "" : "s")")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .monospacedDigit()
+                        }
+                        .padding(.horizontal, 12).frame(height: 32)
+                        .foregroundStyle(Color.primary)
+                        .background(Capsule().fill(Palette.surface.opacity(0.92)))
+                        .overlay(Capsule().strokeBorder(Palette.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Quickly assign sign-in identities, billing rails and tags across all accounts in one screen")
+                }
+
                 if graph.summary.splitCount > 0 {
                     Button {
                         withAnimation(.easeOut(duration: 0.16)) { splitOnly.toggle() }
@@ -772,6 +797,10 @@ struct AccountGraphView: View {
             Divider().frame(height: 28)
 
             HStack(spacing: 8) {
+                if node.account.mode == .manual || node.monthlySubscription != nil {
+                    Button(node.monthlySubscription != nil ? "Edit Plan" : "Set Plan") { editPlan(node.account) }
+                        .buttonStyle(PillButtonStyle(compact: true))
+                }
                 Button("Edit Wiring") { wiringAccount = node.account }
                     .buttonStyle(PillButtonStyle(compact: true))
                 Button("Open Wallet") { openWallet(node.id) }
@@ -843,7 +872,12 @@ struct AccountGraphView: View {
                 }
             }
             Spacer(minLength: 8)
-            if graph.summary.explicitlyTaggedCount < graph.summary.totalAccounts {
+            if graph.summary.unwiredCount > 0 {
+                Button("Quick Wire (\(graph.summary.unwiredCount))") {
+                    showingBatchWire = true
+                }
+                .buttonStyle(PillButtonStyle(compact: true))
+            } else if graph.summary.explicitlyTaggedCount < graph.summary.totalAccounts {
                 Button("Lock Suggested Tags (\(graph.summary.totalAccounts - graph.summary.explicitlyTaggedCount))") {
                     try? store.applyDefaultTagsToUntagged()
                 }
@@ -1069,6 +1103,303 @@ private struct QuickWiringPopover: View {
                                           billingPlatform: billingPlatform, billingIdentity: billingIdentity, notes: notes)
             try store.setAccountTags(account.id, tags: selectedTags)
             onClose()
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+}
+
+// MARK: - Fast Batch Wiring Sheet (wire all wallets in one pass without opening 10 modals)
+
+struct BatchWireSheet: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
+
+    private struct RowDraft: Identifiable {
+        let id: UUID
+        let integrationID: String
+        let providerName: String
+        let label: String
+        var loginMethod: String
+        var loginIdentity: String
+        var billingPlatform: String
+        var billingIdentity: String
+        var primaryTag: String
+        var secondaryTags: [String]
+        let originallyUnwired: Bool
+    }
+
+    @State private var rows: [RowDraft] = []
+    @State private var filterMode = "Unwired"
+    @State private var newIdentityInput = ""
+    @State private var customPaletteIdentities: [String] = []
+    @State private var error: String?
+
+    private var paletteIdentities: [String] {
+        var seen = Set<String>()
+        var all: [String] = []
+        let sources = store.state.savedIdentities
+            + rows.flatMap { [$0.loginIdentity, $0.billingIdentity] }
+            + customPaletteIdentities
+        for raw in sources {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted {
+                all.append(trimmed)
+            }
+        }
+        return all.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    private var displayedIndices: [Int] {
+        rows.indices.filter { idx in
+            filterMode == "All" || rows[idx].originallyUnwired
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack(spacing: 14) {
+                ZStack {
+                    Circle().fill(Palette.accent.opacity(0.16)).frame(width: 40, height: 40)
+                    Image(systemName: "point.3.connected.trianglepath.dotted")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundStyle(Palette.accentInk)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Quick Wire Accounts")
+                        .font(.system(size: 18, weight: .bold))
+                        .tracking(-0.3)
+                    Text("Assign sign-in identities, billing rails and primary stack tags across your wallets in one pass.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                SegmentedPills(options: ["Unwired", "All"], selection: $filterMode) { mode in
+                    mode == "Unwired" ? "Unwired (\(rows.filter(\.originallyUnwired).count))" : "All (\(rows.count))"
+                }
+                Button { dismiss() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(IconButtonStyle())
+                    .accessibilityLabel("Close")
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 16)
+            .background(Palette.surface)
+            .overlay(alignment: .bottom) { Rectangle().fill(Palette.border).frame(height: 1) }
+
+            // Reusable identity palette bar
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text("YOUR IDENTITIES").font(.system(size: 10, weight: .bold)).tracking(0.8).foregroundStyle(.tertiary)
+                    Spacer()
+                    HStack(spacing: 6) {
+                        TextField("Add email or @handle to quick-tap…", text: $newIdentityInput)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .padding(.horizontal, 9).frame(width: 220, height: 26)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.raised))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Palette.border, lineWidth: 1))
+                            .onSubmit { addQuickIdentity() }
+                        Button("Add") { addQuickIdentity() }
+                            .buttonStyle(PillButtonStyle(compact: true))
+                            .disabled(newIdentityInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+                if !paletteIdentities.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(paletteIdentities, id: \.self) { id in
+                                Text(id)
+                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 9).frame(height: 24)
+                                    .background(Capsule().fill(Palette.raised))
+                                    .overlay(Capsule().strokeBorder(Palette.border, lineWidth: 1))
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 11)
+            .background(Palette.surface.opacity(0.6))
+            .overlay(alignment: .bottom) { Rectangle().fill(Palette.border).frame(height: 1) }
+
+            // Scrollable rows
+            ScrollView {
+                VStack(spacing: 10) {
+                    if displayedIndices.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "checkmark.seal.fill").font(.system(size: 24)).foregroundStyle(Palette.positive)
+                            Text("All wallets are wired").font(.system(size: 15, weight: .bold))
+                            Text("Switch to All above to adjust any existing identity, Apple ID or tag.")
+                                .font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 48)
+                    } else {
+                        ForEach(displayedIndices, id: \.self) { idx in
+                            batchRow(index: idx)
+                        }
+                    }
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 16)
+            }
+
+            // Sticky footer
+            VStack(spacing: 8) {
+                if let error { InlineNotice(text: error) }
+                HStack {
+                    Text("\(rows.filter { !$0.loginIdentity.trimmingCharacters(in: .whitespaces).isEmpty }.count) of \(rows.count) wallets have a sign-in identity set")
+                        .font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
+                    Spacer()
+                    Button("Cancel") { dismiss() }.buttonStyle(PillButtonStyle()).keyboardShortcut(.cancelAction)
+                    Button("Save All Wiring") { saveAll() }.buttonStyle(PillButtonStyle(kind: .primary)).keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 14)
+            .background(Palette.surface)
+            .overlay(alignment: .top) { Rectangle().fill(Palette.border).frame(height: 1) }
+        }
+        .frame(width: 820, height: 640)
+        .background(Palette.canvas)
+        .background(SheetChrome())
+        .onAppear { loadDrafts() }
+    }
+
+    private func batchRow(index: Int) -> some View {
+        let row = rows[index]
+        let isSplitRail = BillingRail.isIntermediary(row.billingPlatform) || !row.billingIdentity.trimmingCharacters(in: .whitespaces).isEmpty
+        let tagOptions = AccountGraph.allAvailableTags(in: store.state)
+        let tagColor = Palette.tagColor(row.primaryTag)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                LogoCircle(integrationID: row.integrationID, size: 34, onColor: true)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(row.providerName).font(.system(size: 13.5, weight: .bold)).lineLimit(1)
+                    Text(row.label).font(.system(size: 11.5)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                .frame(width: 175, alignment: .leading)
+
+                // Sign-in identity input
+                VStack(alignment: .leading, spacing: 4) {
+                    TextField("Sign-in email or @handle", text: $rows[index].loginIdentity)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .padding(.horizontal, 10).frame(height: 30)
+                        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Palette.raised))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Palette.border, lineWidth: 1))
+                }
+                .frame(minWidth: 210)
+
+                // Billing rail picker
+                Picker("Rail", selection: $rows[index].billingPlatform) {
+                    Text("Direct / Auto").tag("")
+                    ForEach(BillingRail.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                }
+                .labelsHidden()
+                .frame(width: 152)
+
+                // Primary stack tag picker
+                HStack(spacing: 5) {
+                    Circle().fill(tagColor).frame(width: 7, height: 7)
+                    Picker("Tag", selection: $rows[index].primaryTag) {
+                        ForEach(tagOptions, id: \.self) { Text($0).tag($0) }
+                    }
+                    .labelsHidden()
+                    .frame(width: 118)
+                }
+            }
+
+            // Quick-tap saved identities + optional split payer field
+            HStack(spacing: 8) {
+                if !paletteIdentities.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            Text("Sign-in:").font(.system(size: 10.5)).foregroundStyle(.tertiary)
+                            ForEach(paletteIdentities.prefix(5), id: \.self) { identity in
+                                let active = row.loginIdentity.caseInsensitiveCompare(identity) == .orderedSame
+                                Button(identity) {
+                                    rows[index].loginIdentity = identity
+                                    if identity.hasPrefix("@") { rows[index].loginMethod = "X" }
+                                    else if identity.contains("@gmail.com") && rows[index].loginMethod.isEmpty { rows[index].loginMethod = "Google" }
+                                }
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .padding(.horizontal, 7).frame(height: 22)
+                                .foregroundStyle(active ? Color.primary : Color.secondary)
+                                .background(Capsule().fill(active ? Palette.accent.opacity(0.22) : Palette.raised))
+                                .overlay(Capsule().strokeBorder(active ? Palette.accent.opacity(0.5) : Palette.border, lineWidth: 1))
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                if isSplitRail {
+                    HStack(spacing: 6) {
+                        Text("Payer:").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(Palette.warning)
+                        TextField("Billing email / Apple ID", text: $rows[index].billingIdentity)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .padding(.horizontal, 8).frame(width: 190, height: 24)
+                            .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Palette.raised))
+                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Palette.warning.opacity(0.45), lineWidth: 1))
+                    }
+                }
+            }
+        }
+        .padding(13)
+        .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Palette.surface))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).strokeBorder(Palette.border, lineWidth: 1))
+    }
+
+    private func loadDrafts() {
+        rows = store.state.accounts.map { account in
+            let tags = account.effectiveTags
+            return RowDraft(
+                id: account.id,
+                integrationID: account.integrationID,
+                providerName: Catalogue.integration(account.integrationID)?.name ?? account.integrationID,
+                label: account.label,
+                loginMethod: account.loginMethod ?? "",
+                loginIdentity: account.loginIdentity ?? "",
+                billingPlatform: account.billingPlatform ?? "",
+                billingIdentity: account.billingIdentity ?? "",
+                primaryTag: tags.first ?? AccountTag.aiDevTools.rawValue,
+                secondaryTags: Array(tags.dropFirst()),
+                originallyUnwired: account.trimmedLoginIdentity == nil && account.trimmedBillingIdentity == nil
+            )
+        }
+        if rows.allSatisfy({ !$0.originallyUnwired }) {
+            filterMode = "All"
+        }
+    }
+
+    private func addQuickIdentity() {
+        let trimmed = newIdentityInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !customPaletteIdentities.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            customPaletteIdentities.append(trimmed)
+        }
+        newIdentityInput = ""
+    }
+
+    private func saveAll() {
+        do {
+            let drafts = rows.map { row -> AppStore.AccountWiringDraft in
+                let tags = [row.primaryTag] + row.secondaryTags.filter { $0.caseInsensitiveCompare(row.primaryTag) != .orderedSame }
+                return AppStore.AccountWiringDraft(
+                    id: row.id,
+                    loginIdentity: row.loginIdentity,
+                    loginMethod: row.loginMethod,
+                    billingPlatform: row.billingPlatform,
+                    billingIdentity: row.billingIdentity,
+                    tags: tags
+                )
+            }
+            try store.batchUpdateAccountWiring(drafts)
+            dismiss()
         } catch {
             self.error = error.localizedDescription
         }

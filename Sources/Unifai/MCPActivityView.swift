@@ -110,7 +110,7 @@ struct MCPSubscriptionEditor: View {
     @State private var plan = MCPPurchase.Plan.monthly
     @State private var startedAt = Date.now
     @State private var amount = ""
-    @State private var currency = "USD"
+    @State private var currency = ""
     @State private var existing = false
     @State private var paymentID: UUID?
     @State private var trackRenewal = false
@@ -156,6 +156,11 @@ struct MCPSubscriptionEditor: View {
                     Toggle("Track the next renewal", isOn: $trackRenewal)
                     if trackRenewal { DatePicker("Next renewal", selection: $nextRenewal, displayedComponents: .date) }
                 } footer: { Text("An expected renewal only; automatic payment recording is off.") }
+            }
+        }
+        .onAppear {
+            if currency.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                currency = store.state.defaultCurrency()
             }
         }
         .onChange(of: name) { old, value in if server.isEmpty || server == old.lowercased().replacingOccurrences(of: " ", with: "-") { server = value.lowercased().replacingOccurrences(of: " ", with: "-") } }

@@ -80,10 +80,26 @@ public final class AppStore: ObservableObject {
         }
         return cleaned.isEmpty ? nil : cleaned
     }
+    @discardableResult
     public func addAccount(integrationID: String, label: String, billingScope: String, mode: ConnectionMode, credential: String = "",
                            loginIdentity: String? = nil, loginMethod: String? = nil,
                            billingPlatform: String? = nil, billingIdentity: String? = nil,
-                           tags: [String]? = nil, notes: String? = nil) throws {
+                           tags: [String]? = nil, notes: String? = nil) throws -> ConnectedAccount {
+        try addAccountWithPlan(integrationID: integrationID, label: label, billingScope: billingScope, mode: mode,
+                               credential: credential, loginIdentity: loginIdentity, loginMethod: loginMethod,
+                               billingPlatform: billingPlatform, billingIdentity: billingIdentity,
+                               tags: tags, notes: notes, initialSubscription: nil)
+    }
+
+    /// Creates a wallet, and optionally its initial recurring subscription schedule and confirmed first
+    /// payment, in a single atomic transaction so manual subscriptions are always linked to the exact wallet.
+    @discardableResult
+    public func addAccountWithPlan(integrationID: String, label: String, billingScope: String, mode: ConnectionMode, credential: String = "",
+                                   loginIdentity: String? = nil, loginMethod: String? = nil,
+                                   billingPlatform: String? = nil, billingIdentity: String? = nil,
+                                   tags: [String]? = nil, notes: String? = nil,
+                                   initialSubscription: InitialSubscriptionSetup? = nil,
+                                   now: Date = .now) throws -> ConnectedAccount {
         guard loadFailure == nil else { throw ValidationError.message("Repair the saved data before adding an account.") }
         guard let integration = Catalogue.integration(integrationID), integration.category != .discovery, integration.category != .development else {
             throw ValidationError.message("Choose a financial service from the catalogue.")
@@ -111,17 +127,60 @@ public final class AppStore: ObservableObject {
             throw ValidationError.message("This connection reads the single account signed in on this Mac, and it is already connected.")
         }
         let storesCredential = mode == .live && integration.needsCredential
+        let validatedCredential = storesCredential ? try validateCredential(credential) : ""
         let account = ConnectedAccount(integrationID: integrationID, label: name, billingScope: owner, mode: mode,
                                        loginIdentity: identity, loginMethod: method,
                                        billingPlatform: platform, billingIdentity: biller,
                                        tags: cleanedTags, notes: cleanedNotes)
-        if storesCredential { try vault.write(try validateCredential(credential), accountID: account.id) }
-        do { try change { $0.accounts.append(account) } }
-        catch {
+
+        var scheduleToSave: SubscriptionSchedule?
+        var paymentToSave: PaymentRecord?
+        if let setup = initialSubscription {
+            let cleanPlanName = setup.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let schedule = SubscriptionSchedule(
+                accountID: account.id,
+                name: cleanPlanName.isEmpty ? integration.name : cleanPlanName,
+                price: Money(setup.price.amount, setup.price.currency.trimmingCharacters(in: .whitespacesAndNewlines)),
+                cadence: setup.cadence,
+                nextRenewal: setup.nextRenewal,
+                autoRecord: setup.autoRecord,
+                createdAt: now,
+                status: .active
+            )
+            try Ledger.validate(schedule)
+            scheduleToSave = schedule
+            if let paidAt = setup.paidAt {
+                let payment = PaymentRecord(
+                    accountID: account.id,
+                    description: schedule.name,
+                    kind: .subscription,
+                    money: schedule.price,
+                    paidAt: paidAt,
+                    reference: setup.reference.trimmingCharacters(in: .whitespacesAndNewlines)
+                )
+                try Ledger.validate(payment, existing: state.payments, now: now)
+                paymentToSave = payment
+            }
+        }
+
+        if storesCredential { try vault.write(validatedCredential, accountID: account.id) }
+        do {
+            try change { next in
+                next.accounts.append(account)
+                if let scheduleToSave { next.subscriptions.append(scheduleToSave) }
+                if let paymentToSave {
+                    next.payments.append(paymentToSave)
+                    if let coverage = next.historyCoverage, paymentToSave.paidAt < coverage.start {
+                        next.historyCoverage = .init(start: paymentToSave.paidAt, completeForPeriod: false)
+                    }
+                }
+            }
+        } catch {
             if storesCredential { try? vault.delete(accountID: account.id) }
             throw error
         }
         followWalletRepositories()
+        return account
     }
     public func updateAccount(_ id: UUID, label: String, credential: String,
                               loginIdentity: String?? = nil, loginMethod: String?? = nil,
@@ -193,6 +252,43 @@ public final class AppStore: ObservableObject {
         let existing = account.hasExplicitTags ? account.explicitTags : account.effectiveTags
         let secondary = existing.dropFirst().filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
         try setAccountTags(id, tags: [trimmed] + secondary)
+    }
+
+    public struct AccountWiringDraft: Equatable {
+        public var id: UUID
+        public var loginIdentity: String?
+        public var loginMethod: String?
+        public var billingPlatform: String?
+        public var billingIdentity: String?
+        public var tags: [String]?
+        public init(id: UUID, loginIdentity: String? = nil, loginMethod: String? = nil,
+                    billingPlatform: String? = nil, billingIdentity: String? = nil, tags: [String]? = nil) {
+            self.id = id; self.loginIdentity = loginIdentity; self.loginMethod = loginMethod
+            self.billingPlatform = billingPlatform; self.billingIdentity = billingIdentity; self.tags = tags
+        }
+    }
+
+    /// Updates wiring (sign-in identity, billing rail, payer, tags) for many accounts in one atomic save.
+    public func batchUpdateAccountWiring(_ drafts: [AccountWiringDraft]) throws {
+        var cleaned: [(UUID, String?, String?, String?, String?, [String]?)] = []
+        for draft in drafts {
+            let identity = try cleanLoginField(draft.loginIdentity)
+            let method = try cleanLoginField(draft.loginMethod, maxLength: 60)
+            let platform = try cleanLoginField(draft.billingPlatform, maxLength: 80)
+            let biller = try cleanLoginField(draft.billingIdentity)
+            let tags = try cleanTags(draft.tags)
+            cleaned.append((draft.id, identity, method, platform, biller, tags))
+        }
+        try change { next in
+            for (id, identity, method, platform, biller, tags) in cleaned {
+                guard let index = next.accounts.firstIndex(where: { $0.id == id }) else { continue }
+                next.accounts[index].loginIdentity = identity
+                next.accounts[index].loginMethod = method
+                next.accounts[index].billingPlatform = platform
+                next.accounts[index].billingIdentity = biller
+                if let tags { next.accounts[index].tags = tags }
+            }
+        }
     }
 
     public func updateAccountWiring(_ id: UUID, loginIdentity: String?, loginMethod: String?,

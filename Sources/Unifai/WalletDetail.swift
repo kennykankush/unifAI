@@ -11,6 +11,9 @@ struct WalletDetail: View {
     let accountID: UUID
     @State private var expanded: Set<String> = []
     @State private var editingPayment: PaymentRecord?
+    @State private var addingPayment = false
+    @State private var editingSubscription: SubscriptionSchedule?
+    @State private var addingSubscription = false
     @State private var paymentError: String?
 
     private var account: ConnectedAccount? { store.state.accounts.first { $0.id == accountID } }
@@ -29,6 +32,7 @@ struct WalletDetail: View {
                         if account.snapshot?.resources == nil, account.integrationID == "azure-subscription" {
                             InlineNotice(text: "Resource details appear after the next refresh. They need the Reader role, which the Cost Management Reader role does not include.")
                         }
+                        subscriptionsPanel(account)
                         paymentsPanel(account)
                     }
                     .padding(24)
@@ -43,6 +47,9 @@ struct WalletDetail: View {
         .background(Palette.canvas.ignoresSafeArea())
         .background(SheetChrome())
         .sheet(item: $editingPayment) { PaymentEditor(record: $0) }
+        .sheet(isPresented: $addingPayment) { PaymentEditor(record: nil, initialAccountID: accountID) }
+        .sheet(item: $editingSubscription) { SubscriptionEditor(schedule: $0, resuming: false, initialAccountID: accountID) }
+        .sheet(isPresented: $addingSubscription) { SubscriptionEditor(schedule: nil, resuming: false, initialAccountID: accountID) }
         .alert("Payment could not be updated", isPresented: Binding(get: { paymentError != nil }, set: { if !$0 { paymentError = nil } })) {
             Button("OK", role: .cancel) { paymentError = nil }
         } message: { Text(paymentError ?? "") }
@@ -53,6 +60,7 @@ struct WalletDetail: View {
     private func hero(_ account: ConnectedAccount) -> some View {
         let name = Catalogue.integration(account.integrationID)?.name ?? account.integrationID
         let spent = account.snapshot?.reportedConsumption.first
+        let activeSub = store.state.activeSubscription(for: account.id)
         return ZStack(alignment: .topLeading) {
             MeshBackdrop(colors: Palette.brand(account.integrationID))
             ProviderLogo(integrationID: account.integrationID, size: 190, ink: .white)
@@ -68,6 +76,13 @@ struct WalletDetail: View {
                             .font(.system(size: 12, weight: .medium)).opacity(0.85).lineLimit(2)
                     }
                     Spacer()
+                    if let sub = activeSub {
+                        Button { editingSubscription = sub } label: { Label("Edit Plan", systemImage: "calendar") }
+                            .buttonStyle(PillButtonStyle(kind: .glass, compact: true))
+                    } else if account.mode == .manual {
+                        Button { addingSubscription = true } label: { Label("Set Plan", systemImage: "plus") }
+                            .buttonStyle(PillButtonStyle(kind: .glass, compact: true))
+                    }
                     if account.mode == .live {
                         Button { Task { await store.refreshAccount(account.id) } } label: {
                             HStack(spacing: 6) {
@@ -101,8 +116,22 @@ struct WalletDetail: View {
                 } else if let plan = account.snapshot?.plan {
                     Text("Plan").font(.system(size: 12, weight: .semibold)).opacity(0.8)
                     Text(plan).font(.system(size: 34, weight: .heavy)).tracking(-0.8)
+                    if let sub = activeSub {
+                        Text("\(sub.price.plainText)/\(sub.cadence == .yearly ? "yr" : "mo") · \(sub.isCancelling() && !sub.willRenew() ? "Cancels \(sub.endsOn?.formatted(date: .abbreviated, time: .omitted) ?? "")" : "Next renewal \(sub.nextRenewal.formatted(date: .abbreviated, time: .omitted))")")
+                            .font(.system(size: 12, weight: .medium)).opacity(0.85).padding(.top, 4)
+                    }
+                } else if let sub = activeSub {
+                    Text("\(sub.name) · \(sub.cadence.rawValue)").font(.system(size: 12, weight: .semibold)).opacity(0.85)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        MoneyText(money: sub.price, size: 44, weight: .heavy)
+                        Text(sub.cadence == .yearly ? "/ yr" : "/ mo").font(.system(size: 18, weight: .bold)).opacity(0.8)
+                    }
+                    Text(sub.isCancelling() && !sub.willRenew()
+                         ? "Cancels on \(sub.endsOn?.formatted(date: .abbreviated, time: .omitted) ?? "")"
+                         : "Next renewal \(sub.nextRenewal.formatted(date: .abbreviated, time: .omitted)) · \(sub.recordsAutomatically ? "auto-records" : "manual renewals")")
+                        .font(.system(size: 12, weight: .medium)).opacity(0.85).padding(.top, 4)
                 } else {
-                    Text(account.mode == .manual ? "Manual records" : "No reading yet").font(.system(size: 28, weight: .heavy))
+                    Text(account.mode == .manual ? "No plan set yet" : "No reading yet").font(.system(size: 28, weight: .heavy))
                 }
                 HStack(spacing: 8) {
                     if let observed = account.snapshot?.observedAt { GlassChip(text: "Updated \(observed.formatted(.relative(presentation: .named)))", dot: Palette.lime) }
@@ -352,10 +381,62 @@ struct WalletDetail: View {
         }.surface(padding: 20, radius: 22)
     }
 
+    @ViewBuilder
+    private func subscriptionsPanel(_ account: ConnectedAccount) -> some View {
+        let schedules = store.state.subscriptions(for: account.id)
+        let billing = Catalogue.integration(account.integrationID)?.billing
+        if !schedules.isEmpty || account.mode == .manual || billing == .subscription || billing == .allowance {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionHeading(title: "Subscription", subtitle: schedules.isEmpty ? "Not set" : "\(schedules.count)") {
+                    Button { addingSubscription = true } label: { Label("Add Plan", systemImage: "plus") }
+                        .buttonStyle(PillButtonStyle(compact: true))
+                }
+                if schedules.isEmpty {
+                    Text("No recurring schedule linked yet. Add a subscription plan so this wallet displays its price and next renewal date.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ForEach(schedules) { sub in
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(sub.name).font(.system(size: 13.5, weight: .bold)).lineLimit(1)
+                                    if sub.isPaused() {
+                                        Chip(text: "Paused", tint: .secondary, symbol: "pause.fill")
+                                    } else if sub.isCancelling() && !sub.willRenew(), let endsOn = sub.endsOn {
+                                        Chip(text: "Cancels \(endsOn.formatted(.dateTime.month(.abbreviated).day()))", tint: Palette.warning)
+                                    } else if sub.recordsAutomatically {
+                                        Chip(text: "Auto-records", tint: Palette.accentInk, symbol: "arrow.triangle.2.circlepath")
+                                    }
+                                }
+                                Text(sub.isPaused()
+                                     ? "\(sub.cadence.rawValue) · paused"
+                                     : "Next renewal \(sub.nextRenewal.formatted(date: .abbreviated, time: .omitted)) · \(sub.cadence.rawValue)")
+                                    .font(.system(size: 11.5)).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                                MoneyText(money: sub.price, size: 15, weight: .bold)
+                                Text(sub.cadence == .yearly ? "/yr" : "/mo").font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
+                            }
+                            Button { editingSubscription = sub } label: { Image(systemName: "pencil") }
+                                .buttonStyle(IconButtonStyle()).help("Edit subscription").accessibilityLabel("Edit \(sub.name)")
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 8)
+                        .background(RowHighlight())
+                    }
+                }
+            }
+            .surface(padding: 20, radius: 22)
+        }
+    }
+
     private func paymentsPanel(_ account: ConnectedAccount) -> some View {
         let records = store.state.payments.filter { $0.accountID == account.id }.sorted { $0.paidAt > $1.paidAt }
         return VStack(alignment: .leading, spacing: 8) {
-            SectionHeading(title: "Payments", subtitle: records.isEmpty ? "None recorded" : "\(records.count)")
+            SectionHeading(title: "Payments", subtitle: records.isEmpty ? "None recorded" : "\(records.count)") {
+                Button { addingPayment = true } label: { Label("Add Payment", systemImage: "plus") }
+                    .buttonStyle(PillButtonStyle(compact: true))
+            }
             if records.isEmpty {
                 Text(account.integrationID == "azure-subscription" ? "Azure bills after each month. Unifai records the month's usage as an Estimate at month end; import the invoice to replace it."
                      : "Record top-ups and charges for this wallet in Payments.")

@@ -214,8 +214,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             win.orderOut(nil)
         }
+        func renderView<V: View>(_ root: V, size: NSSize, scheme: ColorScheme, appearance: NSAppearance.Name, filename: String) async {
+            NSApp.appearance = NSAppearance(named: appearance)
+            let rect = NSRect(origin: .zero, size: size)
+            let win = NSWindow(contentRect: rect, styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+            win.titleVisibility = .hidden
+            win.titlebarAppearsTransparent = true
+            win.appearance = NSAppearance(named: appearance)
+            let hosting = NSHostingView(rootView: root.frame(width: size.width, height: size.height).environment(\.colorScheme, scheme))
+            hosting.frame = rect
+            win.contentView = hosting
+            win.makeKeyAndOrderFront(nil)
+            hosting.layoutSubtreeIfNeeded()
+            win.displayIfNeeded()
+            try? await Task.sleep(for: .milliseconds(550))
+            hosting.layoutSubtreeIfNeeded()
+            win.displayIfNeeded()
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let data = rep.representation(using: .png, properties: [:]) {
+                    try? data.write(to: directory.appendingPathComponent(filename))
+                }
+            }
+            win.orderOut(nil)
+        }
         await snapshot(destination: .graph, scheme: .dark, appearance: .darkAqua, filename: "graph-dark.png")
         await snapshot(destination: .graph, scheme: .light, appearance: .aqua, filename: "graph-light.png")
+        let cardAccounts = Array(store.state.accounts.filter {
+            ["grok-subscription", "claude-subscription", "openrouter", "mcp-service"].contains($0.integrationID)
+        }.prefix(4))
+        let cardsShowcase = VStack(alignment: .leading, spacing: 16) {
+            Text("Wallets · Tracked Plans & Live Balances").font(.system(size: 18, weight: .bold))
+            HStack(spacing: 16) {
+                ForEach(cardAccounts) { acct in
+                    WalletCard(
+                        account: acct,
+                        paid: Ledger.paidTotals(store.state.payments.filter { $0.accountID == acct.id }),
+                        subscription: store.state.activeSubscription(for: acct.id),
+                        height: 190
+                    )
+                    .frame(width: 310)
+                }
+            }
+        }
+        .padding(28)
+        .background(Palette.canvas)
+        await renderView(cardsShowcase, size: NSSize(width: 1350, height: 290), scheme: .dark, appearance: .darkAqua, filename: "wallets-cards-dark.png")
+        await renderView(cardsShowcase, size: NSSize(width: 1350, height: 290), scheme: .light, appearance: .aqua, filename: "wallets-cards-light.png")
+        if let grokIntegration = Catalogue.integration("grok-subscription") {
+            await renderView(
+                AccountEditor(integration: grokIntegration, account: nil).environmentObject(store),
+                size: NSSize(width: 590, height: 790), scheme: .dark, appearance: .darkAqua, filename: "add-grok-dark.png"
+            )
+            await renderView(
+                AccountEditor(integration: grokIntegration, account: nil).environmentObject(store),
+                size: NSSize(width: 590, height: 790), scheme: .light, appearance: .aqua, filename: "add-grok-light.png"
+            )
+        }
+        let prepaidSampleID = store.state.accounts.first { Catalogue.integration($0.integrationID)?.billing == .prepaid }?.id
+        await renderView(
+            SubscriptionEditor(schedule: nil, resuming: false, initialAccountID: prepaidSampleID).environmentObject(store),
+            size: NSSize(width: 580, height: 760), scheme: .dark, appearance: .darkAqua, filename: "sub-guardrail-dark.png"
+        )
+        await renderView(
+            BatchWireSheet().environmentObject(store),
+            size: NSSize(width: 820, height: 640), scheme: .dark, appearance: .darkAqua, filename: "batch-wire-dark.png"
+        )
         NSApp.appearance = nil
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }

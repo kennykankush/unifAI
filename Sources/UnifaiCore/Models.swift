@@ -642,6 +642,112 @@ public struct HistoryCoverage: Codable, Equatable {
     public init(start: Date, completeForPeriod: Bool) { self.start = start; self.completeForPeriod = completeForPeriod }
 }
 
+public struct InitialSubscriptionSetup: Equatable {
+    public var name: String
+    public var price: Money
+    public var cadence: BillingCadence
+    public var nextRenewal: Date
+    public var autoRecord: Bool
+    /// When set, records a confirmed subscription payment on this date atomically with the schedule.
+    public var paidAt: Date?
+    public var reference: String
+    public init(name: String, price: Money, cadence: BillingCadence = .monthly, nextRenewal: Date,
+                autoRecord: Bool = true, paidAt: Date? = nil, reference: String = "") {
+        self.name = name; self.price = price; self.cadence = cadence; self.nextRenewal = nextRenewal
+        self.autoRecord = autoRecord; self.paidAt = paidAt; self.reference = reference
+    }
+}
+
+/// Advises on linking subscriptions to the right wallet and catches common prepaid-vs-subscription mistakes.
+public enum SubscriptionWiringAdvisor {
+    public struct MismatchWarning: Equatable {
+        public var message: String
+        public var suggestedAccount: ConnectedAccount?
+        public init(message: String, suggestedAccount: ConnectedAccount?) {
+            self.message = message; self.suggestedAccount = suggestedAccount
+        }
+    }
+
+    private static let siblingSubscriptions: [String: [String]] = [
+        "x-api": ["grok-subscription"],
+        "xai": ["grok-subscription"],
+        "claude-api": ["claude-subscription"],
+        "openai-api": ["codex", "chatgpt"],
+        "gemini-api": ["gemini-consumer"],
+        "perplexity-api": ["perplexity"]
+    ]
+
+    /// Suggests the best-matching account for a typed subscription plan name, strongly preferring
+    /// consumer subscription / allowance wallets over prepaid API consoles.
+    public static func suggestedAccount(forPlanName rawName: String, in accounts: [ConnectedAccount]) -> ConnectedAccount? {
+        let query = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard query.count >= 2, !accounts.isEmpty else { return nil }
+        let tokens = query.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init).filter { $0.count >= 2 }
+
+        var best: (account: ConnectedAccount, score: Int)?
+        for account in accounts {
+            let integration = Catalogue.integration(account.integrationID)
+            let providerName = (integration?.name ?? account.integrationID).lowercased()
+            let label = account.label.lowercased()
+            let id = account.integrationID.lowercased()
+            let billing = integration?.billing
+
+            var score = 0
+            // Explicit consumer keyword matches
+            if (query.contains("grok") || query.contains("supergrok")) && id == "grok-subscription" { score += 120 }
+            if (query.contains("claude") || query.contains("max") || query.contains("pro")) && query.contains("claude") && id == "claude-subscription" { score += 120 }
+            if (query.contains("chatgpt") || query.contains("codex")) && (id == "codex" || id == "chatgpt") { score += 120 }
+            if (query.contains("google") || query.contains("gemini")) && id == "gemini-consumer" { score += 120 }
+            if query.contains("perplexity") && id == "perplexity" { score += 120 }
+            if query.contains("cursor") && id == "cursor" { score += 110 }
+            if query.contains("copilot") && id == "copilot" { score += 110 }
+            if query.contains("windsurf") && id == "windsurf" { score += 110 }
+            if query.contains("mcp") && (id == "mcp-service" || label.contains("mcp")) { score += 100 }
+
+            if !label.isEmpty && (query.contains(label) || label.contains(query)) { score += 70 }
+            if providerName.contains(query) { score += 60 }
+            for token in tokens {
+                if label.contains(token) { score += 35 }
+                if providerName.contains(token) { score += 25 }
+                if id.contains(token) { score += 20 }
+            }
+            guard score > 0 else { continue }
+
+            // Bias strongly toward subscription / allowance accounts and away from prepaid API consoles.
+            switch billing {
+            case .subscription: score += 30
+            case .allowance: score += 24
+            case .prepaid: score -= 25
+            case .payAsYouGo: score -= 10
+            case .none: break
+            }
+            if score > 0 && (best == nil || score > best!.score) {
+                best = (account, score)
+            }
+        }
+        return best?.account
+    }
+
+    /// Flags when a recurring subscription is pointed at a prepaid API credit wallet (such as X Developer Console or xAI API).
+    public static func mismatchWarning(for account: ConnectedAccount?, in accounts: [ConnectedAccount]) -> MismatchWarning? {
+        guard let account, let integration = Catalogue.integration(account.integrationID), integration.billing == .prepaid else {
+            return nil
+        }
+        if let siblingIDs = siblingSubscriptions[account.integrationID],
+           let sibling = accounts.first(where: { siblingIDs.contains($0.integrationID) }) {
+            let siblingName = Catalogue.integration(sibling.integrationID)?.name ?? sibling.integrationID
+            return MismatchWarning(
+                message: "\(integration.name) is a prepaid API balance — did you mean \(siblingName) · \(sibling.label)?",
+                suggestedAccount: sibling
+            )
+        }
+        return MismatchWarning(
+            message: "\(integration.name) tracks prepaid API credits (top-ups belong in Payments). Only link a subscription here if it renews on a fixed schedule.",
+            suggestedAccount: nil
+        )
+    }
+}
+
 public extension PersistentState {
     var coverageStart: Date? { historyCoverage?.start ?? payments.map(\.paidAt).min() }
     var coverageDescription: String {
@@ -651,5 +757,53 @@ public extension PersistentState {
     }
     func visibleReleases(for repository: WatchedRepository) -> [ReleaseItem] {
         repository.releases.filter { repository.includePrereleases || !$0.prerelease }
+    }
+    /// Preferred default currency for new payments and subscriptions: respects Display Currency first.
+    func defaultCurrency(localeCurrency: String? = Locale.current.currency?.identifier) -> String {
+        if let display = displayCurrency?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+           Money.validCurrency(display) {
+            return display
+        }
+        var counts: [String: Int] = [:]
+        for sub in subscriptions where Money.validCurrency(sub.price.currency) {
+            counts[sub.price.currency.uppercased(), default: 0] += 2
+        }
+        for pay in payments where Money.validCurrency(pay.money.currency) {
+            counts[pay.money.currency.uppercased(), default: 0] += 1
+        }
+        if let top = counts.max(by: { $0.value == $1.value ? $0.key > $1.key : $0.value < $1.value })?.key {
+            return top
+        }
+        if let local = localeCurrency?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+           Money.validCurrency(local) {
+            return local
+        }
+        return "USD"
+    }
+    /// Active (non-paused) subscription schedule linked to a wallet, preferring the next upcoming renewal.
+    func activeSubscription(for accountID: UUID, now: Date = .now) -> SubscriptionSchedule? {
+        subscriptions
+            .filter { $0.accountID == accountID && !$0.isPaused(at: now) }
+            .sorted { $0.nextRenewal < $1.nextRenewal }
+            .first
+    }
+    /// All subscription schedules (active and paused) linked to a wallet.
+    func subscriptions(for accountID: UUID) -> [SubscriptionSchedule] {
+        subscriptions
+            .filter { $0.accountID == accountID }
+            .sorted { $0.nextRenewal < $1.nextRenewal }
+    }
+    /// Deduplicated, sorted list of all login and billing identities already saved on this Mac.
+    var savedIdentities: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in accounts.flatMap({ [$0.trimmedLoginIdentity, $0.trimmedBillingIdentity] }).compactMap({ $0 }) {
+            if seen.insert(raw.lowercased()).inserted { result.append(raw) }
+        }
+        return result.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+    /// Accounts that still lack a sign-in identity (useful for quick batch wiring in the Account Graph).
+    var unwiredAccounts: [ConnectedAccount] {
+        accounts.filter { $0.trimmedLoginIdentity == nil && $0.trimmedBillingIdentity == nil }
     }
 }

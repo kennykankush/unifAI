@@ -186,6 +186,11 @@ public struct AccountGraph: Equatable {
         public var splitCount: Int
         public var explicitlyTaggedCount: Int
         public var billingRailCount: Int
+        public var unwiredCount: Int
+        public init(totalAccounts: Int, identityCount: Int, splitCount: Int, explicitlyTaggedCount: Int, billingRailCount: Int, unwiredCount: Int = 0) {
+            self.totalAccounts = totalAccounts; self.identityCount = identityCount; self.splitCount = splitCount
+            self.explicitlyTaggedCount = explicitlyTaggedCount; self.billingRailCount = billingRailCount; self.unwiredCount = unwiredCount
+        }
     }
 
     public var lens: AccountGraphLens
@@ -224,29 +229,32 @@ public struct AccountGraph: Equatable {
     public static func build(state: PersistentState, rates: RateTable?, lens: AccountGraphLens = .byTag, now: Date = .now) -> AccountGraph {
         let activeSubsByAccount: [UUID: [SubscriptionSchedule]] = Dictionary(grouping: state.subscriptions.filter { !$0.isPaused(at: now) && $0.accountID != nil }) { $0.accountID! }
         let accruingByAccount: [UUID: Money] = Dictionary(state.accruingThisMonth(now: now).map { ($0.account.id, $0.amount) }, uniquingKeysWith: { a, _ in a })
+        let paymentsByAccount: [UUID: [PaymentRecord]] = Dictionary(grouping: state.payments.filter { $0.accountID != nil }) { $0.accountID! }
 
         let nodes: [WalletNode] = state.accounts.map { account in
             let provider = Catalogue.integration(account.integrationID)?.name ?? account.integrationID
             let tags = account.effectiveTags
             let primaryTag = tags.first ?? AccountTag.aiDevTools.rawValue
             let secondary = Array(tags.dropFirst())
-            let sub = activeSubsByAccount[account.id]?.first
+            let sub = activeSubsByAccount[account.id]?.sorted(by: { $0.nextRenewal < $1.nextRenewal }).first
             let monthlySub: Money? = sub.map {
                 let amt = $0.cadence == .yearly ? ($0.price.amount / 12).rounded2 : $0.price.amount
                 return Money(amt, $0.price.currency)
             }
             let credit = account.snapshot?.balances.first
             let accruing = accruingByAccount[account.id]
+            let paidFirst = Ledger.paidTotals(paymentsByAccount[account.id] ?? []).first
             let primaryValue: String = {
                 if let sub {
-                    return "\(sub.price.amountText) \(sub.price.currency)" + (sub.cadence == .yearly ? "/yr" : "")
+                    return "\(sub.price.amountText) \(sub.price.currency)" + (sub.cadence == .yearly ? "/yr" : "/mo")
                 }
                 if let credit { return "\(credit.amountText) \(credit.currency)" }
                 if let accruing { return "\(accruing.amountText) \(accruing.currency)" }
                 if let usage = account.snapshot?.providerUsage?.costs.first { return "\(usage.amountText) \(usage.currency)" }
                 if let spent = account.snapshot?.reportedConsumption.first { return "\(spent.amountText) \(spent.currency)" }
                 if let plan = account.snapshot?.plan, !plan.isEmpty { return plan }
-                return account.mode == .manual ? "Manual" : "Live"
+                if let paidFirst, paidFirst.amount > 0 { return "\(paidFirst.amountText) \(paidFirst.currency) paid" }
+                return account.mode == .manual ? "No plan" : "Live"
             }()
 
             let subtitle: String = {
@@ -264,8 +272,12 @@ public struct AccountGraph: Equatable {
                 }
                 if account.hasSplitIdentity, let login, let biller {
                     let shortLogin = login.split(separator: "@").first.map(String.init) ?? login
-                    let payer = rail.map(shortRail) ?? (biller.split(separator: "@").first.map(String.init) ?? biller)
-                    return "login: \(shortLogin) · billed: \(payer)"
+                    let payer = rail.map { raw -> String in
+                        let lower = raw.lowercased()
+                        if lower.contains("apple") { return "Apple" }
+                        return shortRail(raw)
+                    } ?? (biller.split(separator: "@").first.map(String.init) ?? biller)
+                    return "\(shortLogin) · via \(payer)"
                 }
                 if let login, let rail {
                     return "\(login) · \(shortRail(rail))"
@@ -316,7 +328,8 @@ public struct AccountGraph: Equatable {
             identityCount: uniqueIdentities.count,
             splitCount: state.accounts.filter(\.hasSplitIdentity).count,
             explicitlyTaggedCount: state.accounts.filter(\.hasExplicitTags).count,
-            billingRailCount: uniqueRails.count
+            billingRailCount: uniqueRails.count,
+            unwiredCount: state.unwiredAccounts.count
         )
 
         let displayCurrency = state.displayCurrency

@@ -31,7 +31,7 @@ enum Destination: String, CaseIterable, Identifiable {
 enum Editor: Identifiable {
     case monthlyReview(Date)
     case mcpActivity
-    case account(Integration, ConnectedAccount?), payment(PaymentRecord?), subscription(SubscriptionSchedule?, Bool), repository, coverage, settings, wallet(UUID), breakdown(Bool, String), backups, receiptImport
+    case account(Integration, ConnectedAccount?), payment(PaymentRecord?), paymentForAccount(UUID), subscription(SubscriptionSchedule?, Bool), subscriptionForAccount(UUID), repository, coverage, settings, wallet(UUID), breakdown(Bool, String), backups, receiptImport
     var id: String {
         switch self {
         case .monthlyReview(let date): return "review-\(MonthlyReview.monthKey(date))"
@@ -42,7 +42,9 @@ enum Editor: Identifiable {
         case .receiptImport: return "receipt-import"
         case .account(let integration, let account): return "account-\(integration.id)-\(account?.id.uuidString ?? "new")"
         case .payment(let record): return "payment-\(record?.id.uuidString ?? "new")"
+        case .paymentForAccount(let accountID): return "payment-for-\(accountID.uuidString)"
         case .subscription(let record, let resuming): return "subscription-\(record?.id.uuidString ?? "new")-\(resuming ? "resume" : "edit")"
+        case .subscriptionForAccount(let accountID): return "subscription-for-\(accountID.uuidString)"
         case .repository: return "repository"
         case .coverage: return "coverage"
         case .settings: return "settings"
@@ -85,6 +87,13 @@ struct MainView: View {
                     editAccount: { account in
                         if let integration = Catalogue.integration(account.integrationID) {
                             editor = .account(integration, account)
+                        }
+                    },
+                    editPlan: { account in
+                        if let existing = store.state.activeSubscription(for: account.id) ?? store.state.subscriptions(for: account.id).first {
+                            editor = .subscription(existing, false)
+                        } else {
+                            editor = .subscriptionForAccount(account.id)
                         }
                     },
                     addAccount: { destination = .catalogue }
@@ -170,7 +179,9 @@ struct MainView: View {
             case .mcpActivity: MCPActivityView()
             case .account(let integration, let account): AccountEditor(integration: integration, account: account)
             case .payment(let record): PaymentEditor(record: record)
+            case .paymentForAccount(let accountID): PaymentEditor(record: nil, initialAccountID: accountID)
             case .subscription(let schedule, let resuming): SubscriptionEditor(schedule: schedule, resuming: resuming)
+            case .subscriptionForAccount(let accountID): SubscriptionEditor(schedule: nil, resuming: false, initialAccountID: accountID)
             case .repository: RepositoryEditor()
             case .coverage: CoverageEditor()
             case .settings: SettingsEditor()
@@ -540,7 +551,7 @@ struct MainView: View {
                     ScrollView(.horizontal) {
                         HStack(spacing: 16) {
                             ForEach(store.state.accounts.filter { matches($0.label, integrationName($0), $0.loginIdentity ?? "", $0.loginMethod ?? "") }) { account in
-                                WalletCard(account: account, paid: paidTotals(for: account))
+                                WalletCard(account: account, paid: paidTotals(for: account), subscription: store.state.activeSubscription(for: account.id))
                                     .frame(width: 290)
                                     .onTapGesture { editor = .wallet(account.id) }
                                     .contextMenu { walletMenuItems(account) }
@@ -800,8 +811,13 @@ struct MainView: View {
         if SignIn.supports(account.integrationID) { Button(SignIn.title(account.integrationID)) { signIn(account) } }
         Button("Show Details") { editor = .wallet(account.id) }
         Button("Edit Account") { if let integration = Catalogue.integration(account.integrationID) { editor = .account(integration, account) } }
+        if let existingSub = store.state.activeSubscription(for: account.id) ?? store.state.subscriptions(for: account.id).first {
+            Button("Edit Subscription") { editor = .subscription(existingSub, false) }
+        } else {
+            Button("Set Subscription Plan") { editor = .subscriptionForAccount(account.id) }
+        }
         if account.mode == .live { Button("Switch to Manual Records") { perform { try store.switchToManual(account.id) } } }
-        Button("Add Payment") { editor = .payment(.init(accountID: account.id, description: "", kind: .topUp, money: Money(0, "USD"), paidAt: .now)) }
+        Button("Add Payment") { editor = .paymentForAccount(account.id) }
         Divider()
         Button("Remove Account", role: .destructive) { removal = .init(title: "Remove \(account.label)?", action: { try store.removeAccount(account.id) }) }
     }
@@ -958,7 +974,7 @@ struct MainView: View {
 
     private struct TileRow { let label: String; let value: String; var tint: Color = .primary }
 
-    /// One-line facts for a wallet tile, in a fixed order: sign-in identity, usage windows, plan, balance details, spend.
+    /// One-line facts for a wallet tile, in a fixed order: sign-in identity, billing rail, subscription/usage, balance details, spend.
     private func tileRows(_ account: ConnectedAccount) -> [TileRow] {
         var rows: [TileRow] = []
         if let login = account.loginDisplay {
@@ -968,8 +984,21 @@ struct MainView: View {
             rows.append(TileRow(label: account.hasSplitIdentity ? "Billed via (split)" : "Billed via", value: billing,
                                 tint: account.hasSplitIdentity ? Palette.warning : .primary))
         }
+        let activeSub = store.state.activeSubscription(for: account.id)
         guard let snapshot = account.snapshot else {
-            rows.append(TileRow(label: "Status", value: account.mode == .manual ? "Manual records only" : "Refresh to read", tint: .secondary))
+            if let sub = activeSub {
+                let cadenceShort = sub.cadence == .yearly ? "/yr" : "/mo"
+                rows.append(TileRow(label: "Plan", value: "\(sub.name) · \(sub.price.plainText)\(cadenceShort)"))
+                if sub.isCancelling() && !sub.willRenew(), let endsOn = sub.endsOn {
+                    rows.append(TileRow(label: "Ends on", value: endsOn.formatted(date: .abbreviated, time: .omitted), tint: Palette.warning))
+                } else {
+                    let days = daysUntil(sub.nextRenewal)
+                    let tint: Color = days < 0 ? Palette.negative : days <= 7 ? Palette.warning : .primary
+                    rows.append(TileRow(label: "Next renewal", value: "\(sub.nextRenewal.formatted(.dateTime.month(.abbreviated).day())) · \(relativeDays(days))", tint: tint))
+                }
+            } else {
+                rows.append(TileRow(label: "Status", value: account.mode == .manual ? "No subscription linked yet" : "Refresh to read", tint: .secondary))
+            }
             return rows
         }
         if let report = snapshot.providerUsage {
@@ -990,6 +1019,13 @@ struct MainView: View {
         }
         // The card already shows the plan; repeat it only when there is nothing else to say.
         if let plan = snapshot.plan, rows.isEmpty { rows.append(TileRow(label: "Plan", value: plan)) }
+        if let sub = activeSub, rows.count < 3 {
+            let cadenceShort = sub.cadence == .yearly ? "/yr" : "/mo"
+            let dateStr = (sub.isCancelling() && !sub.willRenew() ? sub.endsOn : sub.nextRenewal)?.formatted(.dateTime.month(.abbreviated).day()) ?? ""
+            rows.append(TileRow(label: sub.isCancelling() && !sub.willRenew() ? "Cancels" : "Renewal",
+                                value: "\(sub.price.plainText)\(cadenceShort) · \(dateStr)",
+                                tint: sub.isCancelling() ? Palette.warning : .primary))
+        }
         rows += snapshot.details.map { TileRow(label: $0.label, value: $0.value.plainText) }
         let period = snapshot.consumptionPeriod.map { " (\($0.lowercased()))" } ?? ""
         rows += snapshot.reportedConsumption.map { TileRow(label: "Reported consumption\(period)", value: $0.plainText) }
@@ -997,8 +1033,9 @@ struct MainView: View {
     }
 
     private func walletTile(_ account: ConnectedAccount) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
-            WalletCard(account: account, paid: paidTotals(for: account), height: 190)
+        let activeSub = store.state.activeSubscription(for: account.id)
+        return VStack(alignment: .leading, spacing: 14) {
+            WalletCard(account: account, paid: paidTotals(for: account), subscription: activeSub, height: 190)
                 .onTapGesture { editor = .wallet(account.id) }
                 .help("Show details")
             VStack(alignment: .leading, spacing: 12) {
@@ -1014,6 +1051,12 @@ struct MainView: View {
                         .buttonStyle(PillButtonStyle(compact: true))
                         .disabled(store.refreshingAccounts.contains(account.id) || store.loadFailure != nil)
                         .accessibilityLabel("Refresh \(account.label) \(integrationName(account))")
+                    } else if activeSub == nil {
+                        Button { editor = .subscriptionForAccount(account.id) } label: { Label("Set Plan", systemImage: "calendar.badge.plus") }
+                            .buttonStyle(PillButtonStyle(kind: .primary, compact: true))
+                    } else if let sub = activeSub {
+                        Button { editor = .subscription(sub, false) } label: { Label("Plan", systemImage: "calendar") }
+                            .buttonStyle(PillButtonStyle(compact: true))
                     }
                     if SignIn.supports(account.integrationID) {
                         Button { signIn(account) } label: {
@@ -1066,8 +1109,16 @@ struct MainView: View {
                 }
                 .frame(minHeight: 63, alignment: .top)
                 HStack(spacing: 10) {
-                    Text(account.snapshot.map { "Updated \($0.observedAt.formatted(date: .abbreviated, time: .shortened))" } ?? (account.mode == .manual ? "Manual records" : "Not refreshed yet"))
-                        .lineLimit(1)
+                    let footerLabel: String = {
+                        if let snapshot = account.snapshot {
+                            return "Updated \(snapshot.observedAt.formatted(date: .abbreviated, time: .shortened))"
+                        }
+                        if let sub = activeSub {
+                            return sub.recordsAutomatically ? "Tracked plan · Auto-renews" : "Tracked plan · Manual renewals"
+                        }
+                        return account.mode == .manual ? "No plan linked yet" : "Not refreshed yet"
+                    }()
+                    Text(footerLabel).lineLimit(1)
                     Spacer()
                     if let snapshot = account.snapshot {
                         Button { infoAccount = account.id } label: { Image(systemName: "info.circle") }

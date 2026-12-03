@@ -569,6 +569,7 @@ struct UsageMeter: View {
 struct WalletCard: View {
     let account: ConnectedAccount
     let paid: [Money]
+    var subscription: SubscriptionSchedule? = nil
     var height: CGFloat = 178
     var body: some View {
         let colors = Palette.brand(account.integrationID)
@@ -622,7 +623,19 @@ struct WalletCard: View {
     @ViewBuilder private var health: some View {
         if account.lastError != nil { GlassChip(text: "Failed", dot: Palette.negative) }
         else if account.snapshot?.limitReached == true { GlassChip(text: "Limit reached", dot: Palette.negative) }
-        else if account.mode == .manual { GlassChip(text: "Manual", symbol: "square.and.pencil") }
+        else if account.mode == .manual {
+            if let sub = subscription {
+                if sub.isCancelling() && !sub.willRenew(), let endsOn = sub.endsOn {
+                    GlassChip(text: "Cancels \(endsOn.formatted(.dateTime.month(.abbreviated).day()))", dot: Palette.warning)
+                } else {
+                    GlassChip(text: sub.cadence.rawValue, symbol: "repeat")
+                }
+            } else if !paid.isEmpty {
+                GlassChip(text: "Tracked", symbol: "checkmark.circle")
+            } else {
+                GlassChip(text: "No plan", dot: Palette.warning)
+            }
+        }
         else if account.snapshot == nil { GlassChip(text: "No reading", dot: .white.opacity(0.6)) }
         else if account.snapshot!.isStale() { GlassChip(text: "Stale", dot: Palette.warning) }
         else { GlassChip(text: "Live", dot: Palette.lime) }
@@ -645,12 +658,26 @@ struct WalletCard: View {
                 } else if let plan = account.snapshot?.plan {
                     Text("Plan").font(.system(size: 11, weight: .medium)).opacity(0.7)
                     Text(plan).font(.system(size: 20, weight: .bold)).tracking(-0.4)
+                } else if let sub = subscription {
+                    let subEyebrow: String = {
+                        if sub.isCancelling() && !sub.willRenew(), let endsOn = sub.endsOn {
+                            return "Ends \(endsOn.formatted(.dateTime.month(.abbreviated).day()))"
+                        }
+                        return "Renews \(sub.nextRenewal.formatted(.dateTime.month(.abbreviated).day()))"
+                    }()
+                    Text(subEyebrow).font(.system(size: 11, weight: .medium)).opacity(0.76)
+                    HStack(alignment: .firstTextBaseline, spacing: 3) {
+                        MoneyText(money: sub.price, size: 24)
+                        Text(sub.cadence == .yearly ? "/yr" : "/mo")
+                            .font(.system(size: 12, weight: .bold))
+                            .opacity(0.78)
+                    }
                 } else if let first = paid.first {
                     Text("Paid").font(.system(size: 11, weight: .medium)).opacity(0.7)
                     MoneyText(money: first, size: 24)
                 } else {
-                    Text(account.mode == .manual ? "Records" : "Balance").font(.system(size: 11, weight: .medium)).opacity(0.7)
-                    Text(account.mode == .manual ? "No payments" : "Refresh to read").font(.system(size: 17, weight: .bold))
+                    Text(account.mode == .manual ? "Plan" : "Balance").font(.system(size: 11, weight: .medium)).opacity(0.7)
+                    Text(account.mode == .manual ? "Not set yet" : "Refresh to read").font(.system(size: 17, weight: .bold))
                 }
             }
             Spacer()
@@ -668,6 +695,18 @@ struct WalletCard: View {
                 VStack(alignment: .trailing, spacing: 5) {
                     Text("\(Int((used * 100).rounded()))% used").font(.system(size: 11, weight: .semibold)).monospacedDigit()
                     UsageMeter(used: used).frame(width: 74)
+                }
+            } else if account.snapshot != nil, let sub = subscription {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(sub.isCancelling() && !sub.willRenew() ? "Ends \(sub.endsOn?.formatted(.dateTime.month(.abbreviated).day()) ?? "")" : "Renews \(sub.nextRenewal.formatted(.dateTime.month(.abbreviated).day()))")
+                        .font(.system(size: 10, weight: .medium)).opacity(0.74)
+                    Text("\(sub.price.plainText)\(sub.cadence == .yearly ? "/yr" : "/mo")")
+                        .font(.system(size: 12, weight: .bold)).monospacedDigit()
+                }
+            } else if subscription != nil, let firstPaid = paid.first {
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text("Paid").font(.system(size: 10, weight: .medium)).opacity(0.7)
+                    Text(firstPaid.plainText).font(.system(size: 12, weight: .bold)).monospacedDigit().opacity(0.92)
                 }
             }
         }

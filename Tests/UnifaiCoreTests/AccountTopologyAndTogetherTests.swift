@@ -207,4 +207,86 @@ final class AccountTopologyAndTogetherTests: XCTestCase {
         """.utf8)
         XCTAssertThrowsError(try TogetherBillingClient.decode(bad))
     }
+
+    @MainActor
+    func testAddAccountWithPlanAtomicCreationAndValidationRollback() throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AppStore(repository: StateRepository(directory: dir), vault: MemoryVault())
+        let now = Date(timeIntervalSince1970: 1_796_328_000)
+        let nextMonth = Calendar.current.date(byAdding: .month, value: 1, to: now)!
+
+        // Invalid price must NOT leave an orphaned wallet behind.
+        let invalidSetup = InitialSubscriptionSetup(name: "SuperGrok", price: Money(-5, "SGD"), cadence: .monthly, nextRenewal: nextMonth, paidAt: now)
+        XCTAssertThrowsError(try store.addAccountWithPlan(
+            integrationID: "grok-subscription", label: "Grok Bot", billingScope: "", mode: .manual,
+            loginIdentity: "@ailumidah", loginMethod: "X", tags: ["AI Brain"], initialSubscription: invalidSetup, now: now
+        ))
+        XCTAssertTrue(store.state.accounts.isEmpty)
+        XCTAssertTrue(store.state.subscriptions.isEmpty)
+        XCTAssertTrue(store.state.payments.isEmpty)
+
+        // Valid 1-step creation links wallet + subscription + today's confirmed payment atomically.
+        let validSetup = InitialSubscriptionSetup(name: "SuperGrok", price: Money(42, "SGD"), cadence: .monthly, nextRenewal: nextMonth, paidAt: now, reference: "GROK-001")
+        let wallet = try store.addAccountWithPlan(
+            integrationID: "grok-subscription", label: "Grok Bot", billingScope: "", mode: .manual,
+            loginIdentity: "@ailumidah", loginMethod: "X", tags: ["AI Brain"], initialSubscription: validSetup, now: now
+        )
+        XCTAssertEqual(store.state.accounts.count, 1)
+        XCTAssertEqual(store.state.subscriptions.count, 1)
+        XCTAssertEqual(store.state.payments.count, 1)
+        XCTAssertEqual(store.state.subscriptions[0].accountID, wallet.id)
+        XCTAssertEqual(store.state.subscriptions[0].price, Money(42, "SGD"))
+        XCTAssertEqual(store.state.payments[0].accountID, wallet.id)
+        XCTAssertEqual(store.state.payments[0].money, Money(42, "SGD"))
+        XCTAssertFalse(store.state.payments[0].autoRecorded)
+
+        // Graph displays "42.00 SGD/mo" instead of "Manual" and activeSubscription resolves cleanly.
+        XCTAssertEqual(store.state.activeSubscription(for: wallet.id, now: now)?.name, "SuperGrok")
+        let graph = AccountGraph.build(state: store.state, rates: nil, lens: .byTag, now: now)
+        XCTAssertEqual(graph.allWallets.first?.primaryValueText, "42.00 SGD/mo")
+    }
+
+    func testDefaultCurrencyAndSubscriptionWiringAdvisor() {
+        var state = PersistentState()
+        state.displayCurrency = "SGD"
+        XCTAssertEqual(state.defaultCurrency(localeCurrency: "USD"), "SGD")
+
+        let xDev = ConnectedAccount(integrationID: "x-api", label: "Personal", billingScope: "X Dev", mode: .live, loginIdentity: "ioglogo", loginMethod: "X")
+        let xaiAPI = ConnectedAccount(integrationID: "xai", label: "Kankush", billingScope: "Kankush", mode: .live)
+        let grokBot = ConnectedAccount(integrationID: "grok-subscription", label: "Grok", billingScope: "", mode: .manual, loginIdentity: "@ailumidah", loginMethod: "X")
+        let accounts = [xDev, xaiAPI, grokBot]
+
+        // Typing "Grok" strongly prefers Grok consumer subscription over X Developer Console & xAI API.
+        let suggested = SubscriptionWiringAdvisor.suggestedAccount(forPlanName: "Grok", in: accounts)
+        XCTAssertEqual(suggested?.id, grokBot.id)
+
+        // Linking a subscription to X Developer Console triggers a mismatch guardrail pointing straight to Grok Bot.
+        let warning = SubscriptionWiringAdvisor.mismatchWarning(for: xDev, in: accounts)
+        XCTAssertNotNil(warning)
+        XCTAssertEqual(warning?.suggestedAccount?.id, grokBot.id)
+        XCTAssertNil(SubscriptionWiringAdvisor.mismatchWarning(for: grokBot, in: accounts))
+    }
+
+    @MainActor
+    func testBatchUpdateAccountWiringUpdatesAllWalletsAtomically() throws {
+        let dir = tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AppStore(repository: StateRepository(directory: dir), vault: MemoryVault())
+        let a1 = try store.addAccount(integrationID: "claude-subscription", label: "Development", billingScope: "", mode: .manual)
+        let a2 = try store.addAccount(integrationID: "openrouter", label: "Development", billingScope: "", mode: .manual)
+        XCTAssertEqual(store.state.unwiredAccounts.count, 2)
+
+        try store.batchUpdateAccountWiring([
+            .init(id: a1.id, loginIdentity: "hadidotmulia@gmail.com", loginMethod: "Google",
+                  billingPlatform: "Apple App Store", billingIdentity: "kennykankush@gmail.com", tags: ["AI Brain", "AI Dev Tools"]),
+            .init(id: a2.id, loginIdentity: "kennykankush@gmail.com", loginMethod: "Email",
+                  billingPlatform: "Prepaid Console", billingIdentity: nil, tags: ["Model API"])
+        ])
+
+        XCTAssertTrue(store.state.unwiredAccounts.isEmpty)
+        XCTAssertTrue(store.state.accounts[0].hasSplitIdentity)
+        XCTAssertEqual(store.state.accounts[0].billingDisplay, "Apple App Store · kennykankush@gmail.com")
+        XCTAssertEqual(store.state.accounts[1].loginIdentity, "kennykankush@gmail.com")
+    }
 }
