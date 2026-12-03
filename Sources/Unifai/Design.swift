@@ -571,6 +571,7 @@ struct WalletCard: View {
     let paid: [Money]
     var subscription: SubscriptionSchedule? = nil
     var height: CGFloat = 178
+    var isProposalTarget: Bool = false
     var body: some View {
         let colors = Palette.brand(account.integrationID)
         let name = Catalogue.integration(account.integrationID)?.name ?? account.integrationID
@@ -602,7 +603,10 @@ struct WalletCard: View {
         .foregroundStyle(.white)
         .frame(height: height)
         .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 22, style: .continuous).strokeBorder(Color.white.opacity(0.14), lineWidth: 1))
+        .overlay(
+            RoundedRectangle(cornerRadius: 22, style: .continuous)
+                .strokeBorder(isProposalTarget ? Color.white.opacity(0.55) : Color.white.opacity(0.14), lineWidth: isProposalTarget ? 1.5 : 1)
+        )
         .shadow(color: colors[1].opacity(0.28), radius: 16, y: 8)
         .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .accessibilityElement(children: .combine)
@@ -610,13 +614,22 @@ struct WalletCard: View {
 
     @ViewBuilder private var status: some View {
         HStack(spacing: 6) {
-            if let credits = account.snapshot?.resetCredits, !credits.isEmpty, account.lastError == nil {
-                GlassChip(text: credits.count == 1 ? "Free reset" : "\(credits.count) free resets", symbol: "gift.fill")
+            if isProposalTarget {
+                Text("TARGET WALLET")
+                    .font(.system(size: 10, weight: .heavy))
+                    .tracking(0.3)
+                    .foregroundStyle(Palette.hex(0x151B04))
+                    .padding(.horizontal, 9).frame(height: 24)
+                    .background(Capsule().fill(Palette.lime))
+            } else {
+                if let credits = account.snapshot?.resetCredits, !credits.isEmpty, account.lastError == nil {
+                    GlassChip(text: credits.count == 1 ? "Free reset" : "\(credits.count) free resets", symbol: "gift.fill")
+                }
+                if account.lastError == nil, account.snapshot?.anomalies?.isEmpty == false {
+                    GlassChip(text: "Cost spike", dot: Palette.warning)
+                }
+                health
             }
-            if account.lastError == nil, account.snapshot?.anomalies?.isEmpty == false {
-                GlassChip(text: "Cost spike", dot: Palette.warning)
-            }
-            health
         }
     }
 

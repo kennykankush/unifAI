@@ -2,10 +2,11 @@ import Foundation
 import UnifaiCore
 
 // Unifai MCP server: newline-delimited JSON-RPC 2.0 over stdio.
-// Read-only. Each call re-reads state.json, so answers follow the app's latest saved readings.
-// It never opens Keychain, never makes network requests and never writes.
+// Single-writer safety: reads state.json and writes ONLY additive proposal files into proposals/ for
+// 1-click user approval inside Unifai.app. Never modifies state.json, never opens Keychain, never
+// touches the network, and exposes zero delete tools.
 
-let serverVersion = "0.3.0"
+let serverVersion = "0.4.0"
 let supportedProtocols = ["2025-06-18", "2025-03-26", "2024-11-05"]
 
 func dataDirectory() -> URL {
@@ -89,7 +90,7 @@ let tools: [[String: Any]] = [
         ],
         "annotations": ["readOnlyHint": true, "openWorldHint": false]
     ]
-] + AgentTools.definitions
+] + AgentTools.definitions + AgentProposalTools.definitions
 
 func parseDate(_ text: String) -> Date? {
     let day = DateFormatter()
@@ -130,6 +131,9 @@ func callTool(_ name: String, _ arguments: [String: Any]) throws -> Data {
         let limit = min(200, max(0, (arguments["limit"] as? NSNumber)?.intValue ?? 30))
         return try encoder.encode(AgentReport.timeline(state, kinds: kinds, since: since, limit: limit))
     default:
+        if AgentProposalTools.handles(name) {
+            return try AgentProposalTools.call(name, arguments: arguments, state: state, dataDirectory: repository.directory)
+        }
         return try AgentTools.call(name, arguments: arguments, state: state, rates: RateStore(directory: repository.directory).load())
     }
 }
@@ -154,7 +158,7 @@ func handle(_ message: [String: Any]) {
             "protocolVersion": supportedProtocols.contains(requested) ? requested : supportedProtocols[0],
             "capabilities": ["tools": ["listChanged": false]],
             "serverInfo": ["name": "unifai", "title": "Unifai", "version": serverVersion],
-            "instructions": "Read-only saved data from Unifai. Start with get_overview and get_data_health. Explain totals with get_spending_breakdown; inspect evidence with get_payment; find receipts to reconcile with get_unconfirmed_payments. Use get_account_details for cloud resource costs and wallet coverage, get_renewal_outlook for expected charges, get_headroom before heavy work and get_timeline for recent changes. None of these tools refreshes accounts, confirms payments or makes purchases. Respect freshness and missing coverage. Keep paid, estimated, accruing, expected and remaining-credit measures separate. Only use explicit currency conversions returned by the tools."
+            "instructions": "Unifai agentic finance MCP server (v0.4.0). Start with get_overview, get_data_health, get_renewal_checkins, and get_account_graph. Explain totals with get_spending_breakdown; inspect evidence with get_payment; find receipts to reconcile with get_unconfirmed_payments. Use get_account_details for cloud resource costs and wallet coverage, get_renewal_outlook for expected charges, get_headroom before heavy work and get_timeline for recent changes. To propose changes, use the additive propose_* tools (propose_payment, propose_subscription, propose_renewal_action, propose_account_wiring, propose_receipt_batch, request_refresh) with a stable idempotency_key and your source_agent name. Proposals are queued into Unifai's Command Review Dock for 1-click user approval; state.json is never modified directly, no credentials are accessed, and no destructive deletes exist. Always respect freshness and keep paid, estimated, accruing, expected and remaining-credit measures separate."
         ])
     case "ping":
         reply(id, result: [:])

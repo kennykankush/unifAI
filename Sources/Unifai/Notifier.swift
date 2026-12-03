@@ -35,6 +35,14 @@ import UnifaiCore
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let userInfo = response.notification.request.content.userInfo
+        if (userInfo["openReviewDock"] as? Bool) == true {
+            await MainActor.run {
+                AppRuntime.openMain?()
+                AppRuntime.openReviewDock?()
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            return
+        }
         if (userInfo["openSubscriptions"] as? Bool) == true {
             await MainActor.run {
                 AppRuntime.openMain?()
@@ -213,6 +221,29 @@ import UnifaiCore
         guard enabled, !payments.isEmpty, !AppRuntime.fixtureMode else { return }
         let list = payments.map { "\($0.description) \($0.money.amountText) \($0.money.currency)" }.joined(separator: ", ")
         post("recorded-\(payments[0].id)", title: "Renewal recorded", body: "\(list). Marked Auto until a receipt confirms it.")
+    }
+
+    /// Fires a local macOS notification once per newly queued agent proposal so the user can review it immediately.
+    func notifyNewProposals(_ store: AppStore) {
+        guard enabled, !AppRuntime.fixtureMode, !store.pendingProposals.isEmpty else { return }
+        var sent = Set(defaults.stringArray(forKey: "notifiedAgentProposals") ?? [])
+        var changed = false
+        for proposal in store.pendingProposals {
+            let key = proposal.id.uuidString
+            guard !sent.contains(key) else { continue }
+            sent.insert(key)
+            changed = true
+            let eval = store.evaluateProposal(proposal)
+            let content = UNMutableNotificationContent()
+            content.title = "\(proposal.displayAgentName) proposed a change"
+            content.body = eval.headline
+            content.sound = .default
+            content.userInfo = ["openReviewDock": true]
+            center.add(UNNotificationRequest(identifier: "proposal-\(key)", content: content, trigger: nil))
+        }
+        if changed {
+            defaults.set(Array(sent.sorted().suffix(300)), forKey: "notifiedAgentProposals")
+        }
     }
 
     private func name(_ account: ConnectedAccount) -> String {

@@ -23,6 +23,8 @@ public final class AppStore: ObservableObject {
     @Published public internal(set) var refreshingTimeline = false
     @Published public internal(set) var hasXToken = false
     @Published public internal(set) var timelineErrors: [String: String] = [:]
+    @Published public private(set) var pendingProposals: [AgentProposal] = []
+    @Published public private(set) var proposalHistory: [AgentProposal] = []
     public let repository: StateRepository
     let vault: CredentialVault
     private let balances: BalanceLoader
@@ -41,6 +43,7 @@ public final class AppStore: ObservableObject {
         self.rates = RateStore(directory: repository.directory).load()
         do { state = try repository.load() }
         catch { loadFailure = "Could not load saved data: \(error.localizedDescription) Review Local Backups to recover a saved copy. The original file has been preserved; saving is disabled." }
+        reloadProposals()
     }
     func change(_ update: (inout PersistentState) throws -> Void) throws {
         guard loadFailure == nil else { throw ValidationError.message("Saving is disabled because the saved data could not be loaded.") }
@@ -896,5 +899,170 @@ public final class AppStore: ObservableObject {
         if error is URLError { return "The network request failed. Check your connection and try again. The last successful reading is preserved." }
         if error is ValidationError { return error.localizedDescription }
         return "Refresh failed. The last successful reading is preserved. Check your connection and saved data."
+    }
+
+    // MARK: - Agent Proposal Queue (Command Review Dock)
+
+    public var proposalOutbox: ProposalOutbox { ProposalOutbox(dataDirectory: repository.directory) }
+
+    public func reloadProposals() {
+        let outbox = proposalOutbox
+        pendingProposals = outbox.loadPending()
+        proposalHistory = outbox.loadHistory(limit: 30)
+    }
+
+    public func evaluateProposal(_ proposal: AgentProposal, now: Date = .now) -> AgentProposalGuardrails.Evaluation {
+        AgentProposalGuardrails.evaluate(proposal, against: state, now: now)
+    }
+
+    /// Validates, applies, logs Timeline provenance, and archives a pending agent proposal.
+    @discardableResult
+    public func approveProposal(_ id: UUID, now: Date = .now, triggerRefresh: Bool = true) throws -> AgentProposal {
+        guard loadFailure == nil else { throw ValidationError.message("Repair the saved data before approving proposals.") }
+        guard let proposal = pendingProposals.first(where: { $0.id == id }) else {
+            throw ValidationError.message("Proposal is no longer pending.")
+        }
+        let eval = AgentProposalGuardrails.evaluate(proposal, against: state, now: now)
+        guard eval.isValid else {
+            let reason = eval.checks.filter { $0.level == .error }.map(\.message).joined(separator: " ")
+            throw ValidationError.message(reason.isEmpty ? "Proposal failed validation." : reason)
+        }
+
+        var resolvedAccountID = eval.targetAccountID
+        switch proposal.action {
+        case .recordPayment(let accountID, let description, let kind, let money, let paidAt, let reference):
+            let record = PaymentRecord(accountID: accountID, description: description, kind: kind, money: money, paidAt: paidAt, reference: reference)
+            try savePayment(record, now: now)
+
+        case .upsertSubscription(let scheduleID, let accountID, let name, let price, let cadence, let nextRenewal, let autoRecord, let paidAt, let reference):
+            let existing = scheduleID.flatMap { sid in state.subscriptions.first { $0.id == sid } }
+            var schedule = existing ?? SubscriptionSchedule(
+                id: scheduleID ?? UUID(),
+                accountID: accountID,
+                name: name,
+                price: price,
+                cadence: cadence,
+                nextRenewal: nextRenewal,
+                autoRecord: autoRecord,
+                createdAt: now,
+                status: .active
+            )
+            schedule.accountID = accountID
+            schedule.name = name
+            schedule.price = price
+            schedule.cadence = cadence
+            schedule.nextRenewal = nextRenewal
+            schedule.autoRecord = autoRecord
+            if let paidAt {
+                let payment = PaymentRecord(accountID: accountID, description: name, kind: .subscription, money: price, paidAt: paidAt, reference: reference)
+                try saveSubscriptionWithPayment(schedule, payment: payment, now: now)
+            } else {
+                try saveSubscription(schedule)
+            }
+
+        case .renewalAction(let scheduleID, let decision, let amount, let paidAt, let reference, let updateFuturePrice, let snoozeDays, let endsOn, let removeUnconfirmedAuto):
+            switch decision {
+            case .markPaid:
+                try markRenewalPaid(scheduleID, amount: amount, paidAt: paidAt ?? now, reference: reference, updateFuturePrice: updateFuturePrice, now: now)
+            case .advanceAlreadyPaid:
+                try advanceRenewalWithoutPayment(scheduleID, now: now)
+            case .snooze:
+                try snoozeRenewalCheckIn(scheduleID, days: snoozeDays ?? 3, now: now)
+            case .cancelOrPause:
+                if let endsOn {
+                    try scheduleCancellation(scheduleID, on: endsOn, now: now)
+                } else {
+                    try cancelSubscriptionFromCheckIn(scheduleID, removeUnconfirmedAuto: removeUnconfirmedAuto, now: now)
+                }
+            }
+
+        case .updateAccountWiring(let accountID, let label, let loginIdentity, let loginMethod, let billingPlatform, let billingIdentity, let tags, let notes):
+            guard let existing = state.accounts.first(where: { $0.id == accountID }) else {
+                throw ValidationError.message("Account not found.")
+            }
+            let effectiveLabel = (label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? label! : existing.label
+            try updateAccount(
+                accountID,
+                label: effectiveLabel,
+                credential: "",
+                loginIdentity: loginIdentity.map { Optional($0) },
+                loginMethod: loginMethod.map { Optional($0) },
+                billingPlatform: billingPlatform.map { Optional($0) },
+                billingIdentity: billingIdentity.map { Optional($0) },
+                tags: tags.map { Optional($0) },
+                notes: notes.map { Optional($0) }
+            )
+
+        case .createManualWallet(let integrationID, let label, let loginIdentity, let loginMethod, let billingPlatform, let billingIdentity, let tags, let notes, let initialPlan):
+            let setup = initialPlan.map {
+                InitialSubscriptionSetup(name: $0.name, price: $0.price, cadence: $0.cadence, nextRenewal: $0.nextRenewal,
+                                         autoRecord: $0.autoRecord, paidAt: $0.paidAt, reference: $0.reference)
+            }
+            let created = try addAccountWithPlan(
+                integrationID: integrationID,
+                label: label,
+                billingScope: "",
+                mode: .manual,
+                credential: "",
+                loginIdentity: loginIdentity,
+                loginMethod: loginMethod,
+                billingPlatform: billingPlatform,
+                billingIdentity: billingIdentity,
+                tags: tags,
+                notes: notes,
+                initialSubscription: setup,
+                now: now
+            )
+            resolvedAccountID = created.id
+
+        case .importReceiptBatch(let csv):
+            let rows = try PaymentImport.parse(csv)
+            try importPayments(rows, now: now)
+
+        case .requestRefresh(let accountID):
+            if triggerRefresh {
+                Task { @MainActor in
+                    if let accountID { await self.refreshAccount(accountID, now: .now) }
+                    else { await self.refreshStaleAccounts(olderThan: 0, now: .now) }
+                }
+            }
+        }
+
+        // Record immutable provenance into Timeline (important: false so user isn't self-notified after clicking Approve).
+        let detailParts = ["Approved from \(proposal.displayAgentName)"] + (eval.diffChips.isEmpty ? [] : [eval.diffChips.joined(separator: " · ")])
+        let event = TimelineEvent(
+            id: "agent-proposal-\(proposal.id.uuidString)",
+            date: now,
+            kind: .recorded,
+            title: eval.headline,
+            detail: detailParts.joined(separator: " — "),
+            sourceName: proposal.displayAgentName,
+            accountID: resolvedAccountID,
+            important: false
+        )
+        try? change { next in next.record([event]) }
+
+        try proposalOutbox.archive(proposal, status: .approved, now: now)
+        reloadProposals()
+        return proposal
+    }
+
+    public func rejectProposal(_ id: UUID, now: Date = .now) throws {
+        guard let proposal = pendingProposals.first(where: { $0.id == id }) else { return }
+        try proposalOutbox.archive(proposal, status: .rejected, now: now)
+        reloadProposals()
+    }
+
+    @discardableResult
+    public func approveAllValidProposals(now: Date = .now, triggerRefresh: Bool = true) throws -> Int {
+        let snapshot = pendingProposals.reversed() // Oldest first for deterministic application
+        var applied = 0
+        for proposal in snapshot {
+            let eval = evaluateProposal(proposal, now: now)
+            guard eval.isValid else { continue }
+            _ = try approveProposal(proposal.id, now: now, triggerRefresh: triggerRefresh)
+            applied += 1
+        }
+        return applied
     }
 }

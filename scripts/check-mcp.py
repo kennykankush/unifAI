@@ -57,12 +57,19 @@ def main():
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         ])
-        assert discovery[1]["result"]["serverInfo"]["version"] == "0.3.0"
+        assert discovery[1]["result"]["serverInfo"]["version"] == "0.4.0"
         tools = discovery[2]["result"]["tools"]
-        assert len(tools) == 13
-        assert all(tool["annotations"]["readOnlyHint"] for tool in tools)
+        assert len(tools) == 21, f"expected 21 tools, got {len(tools)}"
+        read_tools = [t for t in tools if t["annotations"].get("readOnlyHint") is True]
+        proposal_tools = [t for t in tools if t["annotations"].get("readOnlyHint") is False]
+        assert len(read_tools) == 15, f"expected 15 read tools, got {len(read_tools)}"
+        assert len(proposal_tools) == 6, f"expected 6 proposal tools, got {len(proposal_tools)}"
+        assert all(t["annotations"].get("destructiveHint") is False for t in proposal_tools)
+        assert all(t["annotations"].get("idempotentHint") is True for t in proposal_tools)
+        assert all(t["annotations"].get("openWorldHint") is False for t in tools)
+
         requests, names = [], {}
-        for index, tool in enumerate(tools, 10):
+        for index, tool in enumerate(read_tools, 10):
             name = tool["name"]
             names[name] = index
             arguments = {}
@@ -85,17 +92,44 @@ def main():
         assert breakdown["estimatedPayments"]["amount"] == 10
         assert replies[names["get_payment"]]["result"]["structuredContent"]["status"] == "estimate"
         assert replies[names["get_unconfirmed_payments"]]["result"]["structuredContent"]["totalEntries"] == 1
+        assert replies[names["get_account_graph"]]["result"]["structuredContent"]["totalAccounts"] == 1
         assert replies[90]["result"]["isError"] is True
         assert replies[91]["error"]["code"] == -32602
         assert hashlib.sha256(source.read_bytes()).hexdigest() == initial
         assert sorted(path.name for path in root.iterdir()) == ["state.json"]
 
+        # Exercise additive proposal outbox: must write ONLY under proposals/, deduplicate retries,
+        # reject invalid payloads, and NEVER mutate state.json.
+        prop_args = {
+            "idempotency_key": "check-mcp-topup-1",
+            "source_agent": "antigravity",
+            "account_id": account_id,
+            "description": "Synthetic API top-up",
+            "kind": "top_up",
+            "amount": 15,
+            "currency": "USD",
+        }
+        prop_replies = exchange([
+            {"jsonrpc": "2.0", "id": 200, "method": "tools/call", "params": {"name": "propose_payment", "arguments": prop_args}},
+            {"jsonrpc": "2.0", "id": 201, "method": "tools/call", "params": {"name": "propose_payment", "arguments": prop_args}},
+            {"jsonrpc": "2.0", "id": 202, "method": "tools/call", "params": {"name": "propose_payment", "arguments": {**prop_args, "idempotency_key": "bad", "amount": -10}}},
+        ])
+        first_prop = prop_replies[200]["result"]["structuredContent"]
+        retry_prop = prop_replies[201]["result"]["structuredContent"]
+        assert prop_replies[200]["result"]["isError"] is False and first_prop["queued"] is True and first_prop["deduplicated"] is False
+        assert prop_replies[201]["result"]["isError"] is False and retry_prop["deduplicated"] is True
+        assert retry_prop["proposalID"] == first_prop["proposalID"]
+        assert prop_replies[202]["result"]["isError"] is True
+        assert hashlib.sha256(source.read_bytes()).hexdigest() == initial
+        proposal_files = list((root / "proposals").glob("*.json"))
+        assert len(proposal_files) == 1
+        assert (proposal_files[0].stat().st_mode & 0o777) == 0o600
+
         source.write_text("corrupt synthetic state")
         failure = exchange([requests[0]])
         assert failure[requests[0]["id"]]["result"]["isError"] is True
         assert source.read_text() == "corrupt synthetic state"
-        assert sorted(path.name for path in root.iterdir()) == ["state.json"]
-    print("PASS: 13 tools over stdio; structured results, argument errors, corrupt-state refusal, and unchanged data.")
+    print("PASS: 21 tools (15 read + 6 additive proposals) over stdio; idempotent outbox, 0600 permissions, zero delete tools, and unchanged state.json.")
 
 
 if __name__ == "__main__":

@@ -29,6 +29,12 @@ public enum AgentTools {
                        "Expands saved recurring schedules across the next 1–366 days. Separates overdue schedules, sums expected charges per currency and optionally converts using current reference rates. This is scheduled cost, not paid spending or a cloud-usage forecast.",
                        ["within_days": ["type": "integer", "minimum": 1, "maximum": 366, "default": 30],
                         "currency": ["type": "string"], "account_id": accountParameter]),
+            definition("get_renewal_checkins", "Renewals waiting for human check-in",
+                       "Lists due or overdue manual renewals (including whether a matching payment was already found), zombie auto-record alerts (2+ unconfirmed Auto charges), unexpected charges on paused plans, and recent unconfirmed Auto entries, enriched with 30-day local MCP usage cues and billing-rail hints.",
+                       ["urgent_only": ["type": "boolean", "default": false, "description": "When true, excludes single recent Auto entries."],
+                        "account_id": accountParameter]),
+            definition("get_account_graph", "Account topology, identities, rails and tags",
+                       "Returns how every wallet is wired: sign-in identity and method, billing rail and separate payer (split billing), stack tags, notes, and a list of unwired accounts missing login or billing rail metadata.", [:]),
             definition("get_data_health", "Check coverage and freshness",
                        "Shows which wallets are manual, missing a reading, stale or failing; history completeness; unconfirmed payment counts; and the budget including accruing usage. Use before drawing conclusions from incomplete data.", [:])
         ]
@@ -126,6 +132,69 @@ public enum AgentTools {
         public var exchangeRatesFetchedAt: Date?
         public var budget: AgentReport.Budget?
     }
+    public struct CheckInEntry: Codable {
+        public var id: String
+        public var scheduleID: UUID
+        public var accountID: UUID?
+        public var account: String?
+        public var name: String
+        public var kind: String
+        public var isUrgent: Bool
+        public var daysOverdue: Int
+        public var price: Money
+        public var nextRenewal: Date
+        public var nextRenewalIfAdvanced: Date
+        public var matchedPaymentID: UUID?
+        public var matchedPaymentAmount: Money?
+        public var matchedPaymentDate: Date?
+        public var unconfirmedAutoCount: Int
+        public var usageNote: String?
+        public var usageIsZero: Bool
+        public var billingHint: String?
+    }
+    public struct RenewalCheckInReport: Codable {
+        public var generatedAt: Date
+        public var urgentCount: Int
+        public var totalCount: Int
+        public var items: [CheckInEntry]
+        public var note: String
+    }
+    public struct WiredAccount: Codable {
+        public var accountID: UUID
+        public var integrationID: String
+        public var providerName: String
+        public var label: String
+        public var mode: String
+        public var loginIdentity: String?
+        public var loginMethod: String?
+        public var billingPlatform: String?
+        public var billingIdentity: String?
+        public var isSplitBilling: Bool
+        public var tags: [String]
+        public var tagsAreAuto: Bool
+        public var notes: String?
+        public var primaryValue: String
+    }
+    public struct UnwiredAccount: Codable {
+        public var accountID: UUID
+        public var integrationID: String
+        public var providerName: String
+        public var label: String
+        public var missing: [String]
+    }
+    public struct AccountGraphReport: Codable {
+        public var generatedAt: Date
+        public var totalAccounts: Int
+        public var identityCount: Int
+        public var billingRailCount: Int
+        public var splitBillingCount: Int
+        public var explicitlyTaggedCount: Int
+        public var unwiredCount: Int
+        public var accounts: [WiredAccount]
+        public var unwiredAccounts: [UnwiredAccount]
+        public var availableTags: [String]
+        public var availableBillingRails: [String]
+    }
 
     public static func call(_ name: String, arguments: [String: Any], state: PersistentState, rates: RateTable?, now: Date = .now) throws -> Data {
         guard let definition = definitions.first(where: { $0["name"] as? String == name }),
@@ -177,10 +246,105 @@ public enum AgentTools {
         case "get_renewal_outlook":
             let days = try integer(arguments, "within_days", default: 30, range: 1...366)
             return try encoder.encode(outlook(state, rates: rates, currency: currency, days: days, accountID: accountID, now: now))
+        case "get_renewal_checkins":
+            let urgentOnly = try boolean(arguments, "urgent_only", default: false)
+            return try encoder.encode(renewalCheckIns(state, accountID: accountID, urgentOnly: urgentOnly, now: now))
+        case "get_account_graph":
+            return try encoder.encode(accountGraph(state, rates: rates, now: now))
         case "get_data_health":
             return try encoder.encode(health(state, rates: rates, now: now))
         default: throw ValidationError.message("Unknown tool: \(name)")
         }
+    }
+
+    public static func renewalCheckIns(_ state: PersistentState, accountID: UUID? = nil, urgentOnly: Bool = false, now: Date = .now) -> RenewalCheckInReport {
+        let all = RenewalCheckIn.pending(in: state, now: now).filter { accountID == nil || $0.schedule.accountID == accountID }
+        let filtered = urgentOnly ? all.filter(\.isUrgent) : all
+        let entries: [CheckInEntry] = filtered.map { item in
+            let kindStr: String
+            var matchedPay: PaymentRecord?
+            var autoCount = 0
+            switch item.kind {
+            case .dueManual(let matched):
+                kindStr = "due_manual"; matchedPay = matched
+            case .zombieAuto(let payments):
+                kindStr = "zombie_auto"; autoCount = payments.count
+            case .recentAuto:
+                kindStr = "recent_auto"; autoCount = 1
+            case .unexpectedCharge(let payment):
+                kindStr = "unexpected_charge"; matchedPay = payment
+            }
+            return CheckInEntry(
+                id: item.id,
+                scheduleID: item.schedule.id,
+                accountID: item.schedule.accountID,
+                account: AgentReport.accountName(state, item.schedule.accountID),
+                name: item.schedule.name,
+                kind: kindStr,
+                isUrgent: item.isUrgent,
+                daysOverdue: item.daysOverdue,
+                price: item.schedule.price,
+                nextRenewal: item.schedule.nextRenewal,
+                nextRenewalIfAdvanced: item.nextDateAfterAdvancing(now: now),
+                matchedPaymentID: matchedPay?.id,
+                matchedPaymentAmount: matchedPay?.money,
+                matchedPaymentDate: matchedPay?.paidAt,
+                unconfirmedAutoCount: autoCount,
+                usageNote: item.usageNote,
+                usageIsZero: item.usageIsZero,
+                billingHint: item.billingHint
+            )
+        }
+        return RenewalCheckInReport(
+            generatedAt: now,
+            urgentCount: all.filter(\.isUrgent).count,
+            totalCount: all.count,
+            items: entries,
+            note: "Use propose_renewal_action with schedule_id to queue a 1-click user confirmation, advancement, snooze or cancellation in Unifai's Command Review Dock."
+        )
+    }
+
+    public static func accountGraph(_ state: PersistentState, rates: RateTable?, now: Date = .now) -> AccountGraphReport {
+        let graph = AccountGraph.build(state: state, rates: rates, lens: .byTag, now: now)
+        let wired: [WiredAccount] = graph.allWallets.map { node in
+            WiredAccount(
+                accountID: node.id,
+                integrationID: node.account.integrationID,
+                providerName: node.providerName,
+                label: node.account.label,
+                mode: node.isLive ? "live" : "manual",
+                loginIdentity: node.account.loginIdentity,
+                loginMethod: node.account.loginMethod,
+                billingPlatform: node.account.billingPlatform,
+                billingIdentity: node.account.billingIdentity,
+                isSplitBilling: node.badgeIsSplit,
+                tags: node.account.effectiveTags,
+                tagsAreAuto: node.isAutoTagged,
+                notes: node.account.notes,
+                primaryValue: node.primaryValueText
+            )
+        }
+        let unwired: [UnwiredAccount] = state.accounts.compactMap { acct in
+            var missing: [String] = []
+            if (acct.loginIdentity?.isEmpty ?? true) { missing.append("login_identity") }
+            if (acct.billingPlatform?.isEmpty ?? true) { missing.append("billing_platform") }
+            guard !missing.isEmpty else { return nil }
+            let provider = Catalogue.integration(acct.integrationID)?.name ?? acct.integrationID
+            return UnwiredAccount(accountID: acct.id, integrationID: acct.integrationID, providerName: provider, label: acct.label, missing: missing)
+        }
+        return AccountGraphReport(
+            generatedAt: now,
+            totalAccounts: graph.summary.totalAccounts,
+            identityCount: graph.summary.identityCount,
+            billingRailCount: graph.summary.billingRailCount,
+            splitBillingCount: graph.summary.splitCount,
+            explicitlyTaggedCount: graph.summary.explicitlyTaggedCount,
+            unwiredCount: unwired.count,
+            accounts: wired,
+            unwiredAccounts: unwired,
+            availableTags: AccountGraph.allAvailableTags(in: state),
+            availableBillingRails: BillingRail.allCases.map(\.rawValue)
+        )
     }
 
     public static func health(_ state: PersistentState, rates: RateTable?, now: Date = .now) -> Health {

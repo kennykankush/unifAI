@@ -64,7 +64,6 @@ struct MainView: View {
     @State private var removal: Removal?
     @State private var chartCurrency = ""
     @State private var chartMode = "Cumulative"
-    @State private var copiedSetup = false
     @State private var signingIn: Set<UUID> = []
     @State private var infoAccount: UUID?
     @State private var timelineFilter = "All"
@@ -75,8 +74,23 @@ struct MainView: View {
     @State private var copiedRequest = false
     @FocusState private var searchFocused: Bool
     @State private var searchActive = false
+    @State private var dockExpanded = true
+    @State private var selectedProposalID: UUID?
+    @State private var showAgentPopover = false
+    @State private var proposalWatcher = ProposalWatcher()
     @Namespace private var navNamespace
     struct Removal: Identifiable { let id = UUID(); let title: String; let action: () throws -> Void }
+
+    private var activeProposal: AgentProposal? {
+        guard dockExpanded, !store.pendingProposals.isEmpty else { return nil }
+        if let id = selectedProposalID, let match = store.pendingProposals.first(where: { $0.id == id }) { return match }
+        return store.pendingProposals.first
+    }
+
+    private var spotlightAccountID: UUID? {
+        guard let proposal = activeProposal else { return nil }
+        return store.evaluateProposal(proposal).targetAccountID
+    }
 
     var body: some View {
         // Pages scroll under the floating bar, so the glass has colour to refract.
@@ -110,7 +124,8 @@ struct MainView: View {
                         page
                         footer
                     }
-                    .padding(.horizontal, 40).padding(.top, 30).padding(.bottom, 28)
+                    .padding(.horizontal, 40).padding(.top, 30)
+                    .padding(.bottom, (dockExpanded && !store.pendingProposals.isEmpty) ? 210 : 28)
                     .frame(maxWidth: 1240, alignment: .leading)
                     .frame(maxWidth: .infinity)
                 }
@@ -129,6 +144,20 @@ struct MainView: View {
                     .allowsHitTesting(false)
             }
             topBar
+            if dockExpanded && !store.pendingProposals.isEmpty {
+                VStack {
+                    Spacer()
+                    CommandReviewDock(
+                        selectedProposalID: $selectedProposalID,
+                        keyboardActive: editor == nil && !searchFocused && !showAgentPopover,
+                        onOpenAgents: { showAgentPopover = true },
+                        onMinimize: { withAnimation(.snappy(duration: 0.24)) { dockExpanded = false } }
+                    )
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, destination == .graph ? 76 : 22)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
         .background(Palette.canvas)
         .background(WindowConfigurator(headerHeight: FloatingBar.inset * 2 + FloatingBar.height, trafficLightsX: FloatingBar.sideInset + 20))
@@ -157,6 +186,7 @@ struct MainView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             try? store.captureCurrentMonthBudget()
             announce(store.recordDueRenewals()); announce(store.closePayAsYouGoPeriods())
+            store.reloadProposals()
         }
         .onChange(of: store.state) { _, _ in Notifier.shared.evaluate(store) }
         .onAppear {
@@ -164,6 +194,34 @@ struct MainView: View {
             AppRuntime.openSettings = { editor = .settings }
             AppRuntime.openMCPActivity = { destination = .catalogue; connectorTab = "MCP activity" }
             AppRuntime.openMonthlyReview = { date in destination = .payments; editor = .monthlyReview(date) }
+            AppRuntime.openReviewDock = {
+                store.reloadProposals()
+                withAnimation(.snappy(duration: 0.24)) {
+                    dockExpanded = true
+                    selectedProposalID = store.pendingProposals.first?.id
+                }
+            }
+            AppRuntime.toggleReviewDock = {
+                store.reloadProposals()
+                if store.pendingProposals.isEmpty {
+                    showAgentPopover.toggle()
+                } else {
+                    withAnimation(.snappy(duration: 0.24)) { dockExpanded.toggle() }
+                }
+            }
+            store.reloadProposals()
+            proposalWatcher.start(directory: store.proposalOutbox.directory) {
+                let previousIDs = Set(store.pendingProposals.map(\.id))
+                store.reloadProposals()
+                let added = store.pendingProposals.filter { !previousIDs.contains($0.id) }
+                if !added.isEmpty {
+                    withAnimation(.snappy(duration: 0.24)) {
+                        dockExpanded = true
+                        if selectedProposalID == nil { selectedProposalID = added.first?.id }
+                    }
+                    Notifier.shared.notifyNewProposals(store)
+                }
+            }
             if let key = AppRuntime.pendingMonthlyReview, let date = MonthlyReview.date(for: key) { AppRuntime.pendingMonthlyReview = nil; destination = .payments; editor = .monthlyReview(date) }
             if AppRuntime.channel != "release", CommandLine.arguments.contains("--test-mcp-activity") { destination = .catalogue; connectorTab = "MCP activity" }
             AppRuntime.navigate = { destination = $0 }
@@ -292,37 +350,44 @@ struct MainView: View {
         }
     }
 
-    /// Setup line for the MCP server shipped inside this app bundle (or a local release build of it).
-    private var mcpCommand: String? {
-        let bundled = Bundle.main.url(forAuxiliaryExecutable: "unifai-mcp")
-        let local = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("release/unifai-mcp")
-        guard let binary = [bundled, local].compactMap({ $0 }).first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else { return nil }
-        let defaultDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Unifai", isDirectory: true)
-        let directory = store.repository.directory.standardizedFileURL
-        let extra = directory == defaultDirectory.standardizedFileURL ? "" : " --data-directory \"\(directory.path)\""
-        let name = AppRuntime.channel == "release" ? "unifai" : "unifai-\(AppRuntime.channel)"
-        return "claude mcp add --scope user \(name) -- \"\(binary.path)\"\(extra)"
-    }
-
     private func agentButton(compact: Bool) -> some View {
-        Button {
-            guard let command = mcpCommand else {
-                store.notice = "Build the MCP server first with scripts/build-mcp.sh, then copy the setup command from here."
-                return
+        let count = store.pendingProposals.count
+        return Button {
+            if count > 0 {
+                if !dockExpanded {
+                    withAnimation(.snappy(duration: 0.24)) { dockExpanded = true }
+                } else {
+                    showAgentPopover.toggle()
+                }
+            } else {
+                showAgentPopover.toggle()
             }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(command, forType: .string)
-            withAnimation { copiedSetup = true }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { withAnimation { copiedSetup = false } }
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: copiedSetup ? "checkmark" : "sparkles").font(.system(size: 12, weight: .bold))
-                if !compact { Text(copiedSetup ? "Command copied" : "Agent access") }
+                Image(systemName: "sparkles").font(.system(size: 12, weight: .bold))
+                if count > 0 {
+                    if !compact { Text("Review Queue") }
+                    Text("\(count)")
+                        .font(.system(size: 11, weight: .bold))
+                        .monospacedDigit()
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 6.5).frame(height: 19)
+                        .background(Capsule().fill(Palette.accentDeep))
+                } else if !compact {
+                    Text("Agents")
+                }
             }
         }
         .buttonStyle(PillButtonStyle(kind: .white))
-        .accessibilityLabel(copiedSetup ? "Command copied" : "Agent access")
-        .help(mcpCommand.map { "Copy the MCP setup command so coding agents can read balances and spend (read-only):\n\($0)" } ?? "Build the MCP server with scripts/build-mcp.sh")
+        .accessibilityLabel(count > 0 ? "Review Queue, \(count) pending agent proposals" : "Agent Access")
+        .help(count > 0 ? "\(count) agent proposal\(count == 1 ? "" : "s") waiting in the Command Review Dock (⌘J)" : "Connected coding agents (Claude Code, Codex, Antigravity) & proposal history")
+        .popover(isPresented: $showAgentPopover, arrowEdge: .bottom) {
+            AgentAccessPopover(onOpenDock: {
+                showAgentPopover = false
+                withAnimation(.snappy(duration: 0.24)) { dockExpanded = true }
+            })
+            .environmentObject(store)
+        }
     }
 
     private var footer: some View {
@@ -566,8 +631,14 @@ struct MainView: View {
                     ScrollView(.horizontal) {
                         HStack(spacing: 16) {
                             ForEach(store.state.accounts.filter { matches($0.label, integrationName($0), $0.loginIdentity ?? "", $0.loginMethod ?? "") }) { account in
-                                WalletCard(account: account, paid: paidTotals(for: account), subscription: store.state.activeSubscription(for: account.id))
+                                let isTarget = spotlightAccountID == account.id
+                                let isDimmed = spotlightAccountID != nil && !isTarget
+                                WalletCard(account: account, paid: paidTotals(for: account), subscription: store.state.activeSubscription(for: account.id), isProposalTarget: isTarget)
                                     .frame(width: 290)
+                                    .offset(y: isTarget ? -4 : 0)
+                                    .opacity(isDimmed ? 0.42 : 1)
+                                    .scaleEffect(isDimmed ? 0.985 : 1)
+                                    .animation(.easeOut(duration: 0.22), value: spotlightAccountID)
                                     .onTapGesture { editor = .wallet(account.id) }
                                     .contextMenu { walletMenuItems(account) }
                             }
@@ -1049,8 +1120,10 @@ struct MainView: View {
 
     private func walletTile(_ account: ConnectedAccount) -> some View {
         let activeSub = store.state.activeSubscription(for: account.id)
+        let isTarget = spotlightAccountID == account.id
+        let isDimmed = spotlightAccountID != nil && !isTarget
         return VStack(alignment: .leading, spacing: 14) {
-            WalletCard(account: account, paid: paidTotals(for: account), subscription: activeSub, height: 190)
+            WalletCard(account: account, paid: paidTotals(for: account), subscription: activeSub, height: 190, isProposalTarget: isTarget)
                 .onTapGesture { editor = .wallet(account.id) }
                 .help("Show details")
             VStack(alignment: .leading, spacing: 12) {
@@ -1159,7 +1232,15 @@ struct MainView: View {
         }
         .padding(10).padding(.bottom, 6)
         .background(RoundedRectangle(cornerRadius: 28, style: .continuous).fill(Palette.surface))
-        .overlay(RoundedRectangle(cornerRadius: 28, style: .continuous).strokeBorder(Palette.border))
+        .overlay(
+            RoundedRectangle(cornerRadius: 28, style: .continuous)
+                .strokeBorder(isTarget ? Color.primary.opacity(0.45) : Palette.border, lineWidth: isTarget ? 1.5 : 1)
+        )
+        .shadow(color: isTarget ? Color.black.opacity(0.32) : .clear, radius: 22, y: 10)
+        .offset(y: isTarget ? -4 : 0)
+        .opacity(isDimmed ? 0.42 : 1)
+        .scaleEffect(isDimmed ? 0.985 : 1)
+        .animation(.easeOut(duration: 0.22), value: spotlightAccountID)
     }
 
     // MARK: Payments

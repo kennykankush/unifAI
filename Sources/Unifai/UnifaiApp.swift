@@ -108,6 +108,7 @@ struct MainWindowCommands: Commands {
         }
         CommandGroup(after: .newItem) {
             Button("MCP Activity…") { openWindow(id: "main"); AppRuntime.openMCPActivity?() }
+            Button("Toggle Review Dock") { openWindow(id: "main"); AppRuntime.toggleReviewDock?() }.keyboardShortcut("j", modifiers: .command)
             Button("Show Unifai") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }.keyboardShortcut("1", modifiers: .command)
             Button("Show Companion") { AppRuntime.showCompanion?() }.keyboardShortcut("m", modifiers: [.command, .shift])
         }
@@ -158,6 +159,8 @@ struct MainWindowCommands: Commands {
     static var openSettings: (() -> Void)?
     static var openMCPActivity: (() -> Void)?
     static var openMonthlyReview: ((Date) -> Void)?
+    static var openReviewDock: (() -> Void)?
+    static var toggleReviewDock: (() -> Void)?
     static var pendingMonthlyReview: String?
     static var navigate: ((Destination) -> Void)?
 }
@@ -305,6 +308,110 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         await renderView(checkInShowcase, size: NSSize(width: 920, height: 540), scheme: .dark, appearance: .darkAqua, filename: "checkin-dark.png")
         await renderView(checkInShowcase, size: NSSize(width: 920, height: 540), scheme: .light, appearance: .aqua, filename: "checkin-light.png")
         await renderView(RenewalConfirmSheet(schedule: sampleSub2).environmentObject(store), size: NSSize(width: 520, height: 390), scheme: .dark, appearance: .darkAqua, filename: "confirm-sheet-dark.png")
+
+        // Showcase v0.10.0 Direction 2: Command Review Dock + Target-Wallet Spotlight + 3-Host Agent Hub
+        let outbox = store.proposalOutbox
+        let qaTargetAcct = store.state.accounts.first { $0.integrationID == "openrouter" } ?? store.state.accounts.first
+        let qaClaudeAcct = store.state.accounts.first { $0.integrationID == "claude-subscription" }
+        let qaGrokAcct = store.state.accounts.first { $0.integrationID == "grok-subscription" }
+        let qaP1 = AgentProposal(
+            idempotencyKey: "qa-demo-topup-1",
+            sourceAgent: "antigravity",
+            createdAt: Date.now.addingTimeInterval(-15),
+            reason: "Logged from developer console receipt screenshot shared in chat",
+            action: .recordPayment(accountID: qaTargetAcct?.id, description: "API credit top-up", kind: .topUp, money: Money(10, "USD"), paidAt: Date.now, reference: "INV-2026-1204")
+        )
+        let qaP2 = AgentProposal(
+            idempotencyKey: "qa-demo-wire-2",
+            sourceAgent: "claude-code",
+            createdAt: Date.now.addingTimeInterval(-240),
+            reason: "Matched Apple App Store billing rail on personal email",
+            action: .updateAccountWiring(accountID: qaClaudeAcct?.id ?? qaTargetAcct?.id ?? UUID(), label: nil, loginIdentity: "hadidotmulia@gmail.com", loginMethod: "Google", billingPlatform: "Apple App Store", billingIdentity: "kennykankush@gmail.com", tags: ["AI Brain", "AI Dev Tools"], notes: nil)
+        )
+        let qaP3 = AgentProposal(
+            idempotencyKey: "qa-demo-sub-3",
+            sourceAgent: "codex",
+            createdAt: Date.now.addingTimeInterval(-720),
+            reason: "Monthly subscription check from terminal session",
+            action: .upsertSubscription(scheduleID: nil, accountID: qaGrokAcct?.id, name: "SuperGrok", price: Money(42, "SGD"), cadence: .monthly, nextRenewal: Date.now.addingTimeInterval(30 * 86400), autoRecord: false, paidAt: Date.now, reference: "APL-90124")
+        )
+        _ = try? outbox.enqueue(qaP1)
+        _ = try? outbox.enqueue(qaP2)
+        _ = try? outbox.enqueue(qaP3)
+        store.reloadProposals()
+
+        // Composite Direction 2 QA view (non-LazyVGrid so cacheDisplay renders 100% faithfully in dark & light)
+        let dockWallets = Array(store.state.accounts.prefix(3))
+        let dockShowcase = ZStack(alignment: .bottom) {
+            VStack(alignment: .leading, spacing: 24) {
+                HStack {
+                    HStack(spacing: 10) {
+                        AppMark(size: 30)
+                        Text("Unifai.").font(.system(size: 19, weight: .semibold)).tracking(-0.6)
+                    }
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles").font(.system(size: 12, weight: .bold))
+                        Text("Review Queue").font(.system(size: 13, weight: .semibold))
+                        Text("\(store.pendingProposals.count)")
+                            .font(.system(size: 11, weight: .bold)).monospacedDigit()
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 6.5).frame(height: 19)
+                            .background(Capsule().fill(Palette.accentDeep))
+                    }
+                    .foregroundStyle(Palette.hex(0x0B0B0C))
+                    .padding(.horizontal, 14).frame(height: 36)
+                    .background(Capsule().fill(Color.white))
+                    .overlay(Capsule().strokeBorder(Color.black.opacity(0.08), lineWidth: 1))
+                }
+                .padding(.horizontal, 20).padding(.vertical, 10)
+                .background(Capsule().fill(Palette.surface))
+                .overlay(Capsule().strokeBorder(Palette.border, lineWidth: 1))
+
+                HStack(spacing: 18) {
+                    ForEach(dockWallets) { acct in
+                        let isTarget = acct.id == qaTargetAcct?.id
+                        WalletCard(account: acct, paid: Ledger.paidTotals(store.state.payments.filter { $0.accountID == acct.id }),
+                                   subscription: store.state.activeSubscription(for: acct.id), height: 190, isProposalTarget: isTarget)
+                            .offset(y: isTarget ? -4 : 0)
+                            .opacity(isTarget ? 1 : 0.42)
+                            .scaleEffect(isTarget ? 1 : 0.985)
+                    }
+                }
+                Spacer()
+            }
+            .padding(28)
+
+            CommandReviewDock(
+                selectedProposalID: .constant(qaP1.id),
+                keyboardActive: false,
+                onOpenAgents: {},
+                onMinimize: {}
+            )
+            .environmentObject(store)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 24)
+        }
+        .background(Palette.canvas)
+
+        await renderView(dockShowcase, size: NSSize(width: 1180, height: 610), scheme: .dark, appearance: .darkAqua, filename: "review-dock-dark.png")
+        await renderView(dockShowcase, size: NSSize(width: 1180, height: 610), scheme: .light, appearance: .aqua, filename: "review-dock-light.png")
+
+        // Also seed 1 approved history item to showcase the 3-Host Agent Access Popover audit trail
+        try? outbox.archive(qaP3, status: .approved, now: Date.now.addingTimeInterval(-120))
+        store.reloadProposals()
+        await renderView(
+            AgentAccessPopover(onOpenDock: {}).environmentObject(store).padding(16).background(Palette.canvas),
+            size: NSSize(width: 472, height: 590), scheme: .dark, appearance: .darkAqua, filename: "agent-hub-dark.png"
+        )
+        await renderView(
+            AgentAccessPopover(onOpenDock: {}).environmentObject(store).padding(16).background(Palette.canvas),
+            size: NSSize(width: 472, height: 590), scheme: .light, appearance: .aqua, filename: "agent-hub-light.png"
+        )
+        // Clean synthetic QA proposals from fixture outbox
+        try? FileManager.default.removeItem(at: outbox.directory)
+        store.reloadProposals()
+
         NSApp.appearance = nil
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
