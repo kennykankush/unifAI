@@ -95,12 +95,17 @@ public enum Catalogue {
         ]
         let providers = [
             ("perplexity-api", "Perplexity API"), ("groq", "Groq"),
-            ("mistral", "Mistral"), ("together", "Together AI"),
+            ("mistral", "Mistral"),
             ("replicate", "Replicate"), ("huggingface", "Hugging Face"),
             ("dashscope", "Alibaba / DashScope"),
             ("minimax", "MiniMax"), ("zai", "Z.ai"),
             ("azure", "Azure AI / Foundry (manual)"), ("bedrock", "AWS Bedrock"), ("vertex", "Google Vertex AI")
         ]
+        items.append(.init(id: "together", name: "Together AI", category: .providers, status: .ready, evidence: .documented,
+                           method: "API key · read-only billing usage report",
+                           capabilities: "Live month-to-date cost by product, day and credit tier (prepaid, promo credit or postpaid)",
+                           limitation: "Calls GET /v1/billing/usage for the current UTC month (billing usage API beta). Does not return remaining prepaid balance; record or import top-up receipts separately.",
+                           source: URL(string: "https://docs.together.ai/reference/billing-usage")))
         items.append(.init(id: "xai", name: "xAI / Grok API", category: .providers, status: .ready, evidence: .documented,
                            method: "Team ID and Management API key · read-only prepaid balance",
                            capabilities: "Live prepaid credit balance in US dollars and reported top-up history; detects later top-ups",
@@ -147,6 +152,7 @@ public enum Catalogue {
             ("copilot", "GitHub Copilot"), ("gemini-cli", "Gemini CLI"),
             ("windsurf", "Windsurf"), ("opencode", "OpenCode"), ("cline", "Cline"), ("roo", "Roo Code"),
             ("continue", "Continue"), ("zed", "Zed"), ("kiro", "Kiro"), ("perplexity", "Perplexity subscription"),
+            ("mcp-service", "MCP Server / Agent Tool"),
             ("local", "Local inference"), ("custom", "Custom service")
         ]
         for (id, name) in providers + tools {

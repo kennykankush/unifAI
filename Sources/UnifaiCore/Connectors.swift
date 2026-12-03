@@ -44,6 +44,7 @@ public struct BalanceClient {
         if integrationID == "xai" { return try await XAIBillingClient(session: session).fetch(credential: credential, now: now) }
         if integrationID == "fireworks" { return try await FireworksBillingClient(session: session).fetch(credential: credential, now: now) }
         if integrationID == "cursor" { return try await CursorSpendClient(session: session).fetch(credential: credential, now: now) }
+        if integrationID == "together" { return try await TogetherBillingClient(session: session).fetch(credential: credential, now: now) }
         let endpoint: String
         switch integrationID {
         case "openrouter": endpoint = "https://openrouter.ai/api/v1/credits"
@@ -1353,6 +1354,136 @@ public struct CursorSpendClient {
         var snapshot = BalanceSnapshot(balances: [], observedAt: now, source: source, coverage: note)
         snapshot.providerUsage = ProviderUsage(period: period, costLabel: "On-demand spend", costs: [onDemand],
                                                meters: meters, details: details, note: note)
+        return snapshot
+    }
+}
+
+/// Reads Together AI month-to-date billing usage (`GET https://api.together.ai/v1/billing/usage`).
+public struct TogetherBillingClient {
+    private let session: URLSession
+    public init(session: URLSession = BalanceClient.privateSession()) { self.session = session }
+    public static let source = URL(string: "https://api.together.ai/settings/billing")!
+
+    struct Page: Decodable {
+        struct Window: Decodable {
+            struct LineItem: Decodable {
+                struct AppliedCredit: Decodable { let type: String? }
+                let product_name: String?
+                let cost: String?
+                let applied_credit: AppliedCredit?
+            }
+            let date: String?
+            let start_time: String?
+            let line_items: [LineItem]?
+        }
+        let organization_id: String?
+        let billing_period: String?
+        let currency: String?
+        let data: [Window]?
+        let next_cursor: String?
+    }
+
+    public func fetch(credential: String, now: Date = .now) async throws -> BalanceSnapshot {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let comps = utc.dateComponents([.year, .month], from: now)
+        let month = String(format: "%04d-%02d", comps.year ?? 2026, comps.month ?? 1)
+        var pages: [Data] = []
+        var cursor: String?
+        for _ in 0..<8 {
+            var components = URLComponents(string: "https://api.together.ai/v1/billing/usage")!
+            var items = [URLQueryItem(name: "month", value: month), URLQueryItem(name: "granularity", value: "day"), URLQueryItem(name: "limit", value: "100")]
+            if let cursor { items.append(URLQueryItem(name: "after", value: cursor)) }
+            components.queryItems = items
+            var request = URLRequest(url: components.url!)
+            request.httpMethod = "GET"
+            request.setValue("Bearer \(credential)", forHTTPHeaderField: "Authorization")
+            request.setValue("application/json", forHTTPHeaderField: "Accept")
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse else { throw ConnectorError.invalidResponse }
+            switch http.statusCode {
+            case 200..<300: break
+            case 401, 403:
+                throw ValidationError.message("Together AI refused the API key. Check that your organization has the billing usage API enabled.")
+            case 429: throw ConnectorError.rateLimited
+            default: throw ConnectorError.unavailable(http.statusCode)
+            }
+            pages.append(data)
+            let decoded: Page
+            do { decoded = try JSONDecoder().decode(Page.self, from: data) }
+            catch { throw ConnectorError.invalidResponse }
+            if let next = decoded.next_cursor, !next.isEmpty { cursor = next } else { break }
+        }
+        return try Self.decode(pages: pages, now: now)
+    }
+
+    public static func decode(_ data: Data, now: Date = .now) throws -> BalanceSnapshot {
+        try decode(pages: [data], now: now)
+    }
+
+    public static func decode(pages: [Data], now: Date = .now) throws -> BalanceSnapshot {
+        guard !pages.isEmpty else { throw ConnectorError.invalidResponse }
+        var currency = "USD"
+        var orgID: String?
+        var totalCost: Decimal = 0
+        var prepaidCovered: Decimal = 0
+        var promoCovered: Decimal = 0
+        var byProduct: [String: Decimal] = [:]
+        var byDay: [String: Decimal] = [:]
+
+        for data in pages {
+            let page: Page
+            do { page = try JSONDecoder().decode(Page.self, from: data) }
+            catch { throw ConnectorError.invalidResponse }
+            if let c = page.currency?.uppercased(), !c.isEmpty {
+                guard Money.validCurrency(c) else { throw ConnectorError.invalidResponse }
+                currency = c
+            }
+            if let org = page.organization_id, !org.isEmpty { orgID = org }
+            for window in page.data ?? [] {
+                let rawDay = window.date ?? window.start_time.map { String($0.prefix(10)) } ?? ""
+                let dayKey = String(rawDay.prefix(10))
+                let validDay = dayKey.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"#, options: .regularExpression) != nil
+                for item in window.line_items ?? [] {
+                    guard let rawCost = item.cost else { continue }
+                    let cleaned = rawCost.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard cleaned.range(of: #"^-?[0-9]+(\.[0-9]+)?$"#, options: .regularExpression) != nil,
+                          let amount = Decimal(string: cleaned, locale: Locale(identifier: "en_US_POSIX")),
+                          !amount.isNaN, amount >= 0 else { throw ConnectorError.invalidResponse }
+                    totalCost += amount
+                    let name = item.product_name?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let product = (name?.isEmpty == false) ? name! : "Inference"
+                    byProduct[product, default: 0] += amount
+                    if validDay { byDay[dayKey, default: 0] += amount }
+                    switch item.applied_credit?.type?.uppercased() {
+                    case "PREPAID": prepaidCovered += amount
+                    case "CREDIT": promoCovered += amount
+                    default: break
+                    }
+                }
+            }
+        }
+
+        let services = byProduct.filter { $0.value > 0 }
+            .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+            .map { CostLine(name: $0.key, cost: Money($0.value.rounded2, currency)) }
+        var details: [BalanceDetail] = []
+        if prepaidCovered > 0 { details.append(BalanceDetail("Covered by prepaid", Money(prepaidCovered.rounded2, currency))) }
+        if promoCovered > 0 { details.append(BalanceDetail("Covered by promo credits", Money(promoCovered.rounded2, currency))) }
+        if details.isEmpty { details = Array(services.prefix(3).map { BalanceDetail($0.name, $0.cost) }) }
+
+        var snapshot = BalanceSnapshot(
+            balances: [],
+            details: details,
+            reportedConsumption: [Money(totalCost.rounded2, currency)],
+            observedAt: now,
+            source: source,
+            coverage: "Month-to-date usage from Together AI billing API (UTC). Settled invoices and credit top-ups remain separate until imported.",
+            consumptionPeriod: "This month"
+        )
+        snapshot.services = services.isEmpty ? nil : services
+        snapshot.dailyCosts = byDay.isEmpty ? nil : byDay.keys.sorted().map { DailyCost(day: $0, amount: byDay[$0]!.rounded2) }
+        if let orgID { snapshot.providerScope = "together:\(orgID.lowercased())" }
         return snapshot
     }
 }

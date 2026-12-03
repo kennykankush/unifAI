@@ -2,6 +2,7 @@
 .swiftpm/
 dist/
 .qa/
+.design/
 .DS_Store
 *.xcuserstate
 HANDOFF.md

@@ -270,11 +270,23 @@ public struct ConnectedAccount: Codable, Identifiable, Hashable {
     public var loginIdentity: String?
     /// Optional sign-in provider/method (e.g. Email, Google, X, GitHub, Apple, Microsoft).
     public var loginMethod: String?
+    /// Optional billing intermediary or payment rail (e.g. Apple App Store, Google Play, Direct / Stripe, Prepaid Console, Employer / Org).
+    public var billingPlatform: String?
+    /// Optional payer email, Apple ID or billing handle when different from sign-in identity.
+    public var billingIdentity: String?
+    /// Optional stack tags (e.g. "AI Brain", "AI Dev Tools", "Model API", "Cloud & Infra", "MCP & Tools", or custom tags).
+    public var tags: [String]?
+    /// Optional local note (e.g. "Billed via Apple ID", "Promo credits expire Dec 2026").
+    public var notes: String?
     public init(id: UUID = UUID(), integrationID: String, label: String, billingScope: String = "", mode: ConnectionMode,
-                loginIdentity: String? = nil, loginMethod: String? = nil) {
+                loginIdentity: String? = nil, loginMethod: String? = nil,
+                billingPlatform: String? = nil, billingIdentity: String? = nil,
+                tags: [String]? = nil, notes: String? = nil) {
         self.id = id; self.integrationID = integrationID; self.label = label
         self.billingScope = billingScope; self.mode = mode; self.createdAt = .now
         self.loginIdentity = loginIdentity; self.loginMethod = loginMethod
+        self.billingPlatform = billingPlatform; self.billingIdentity = billingIdentity
+        self.tags = tags; self.notes = notes
     }
     public var loginDisplay: String? {
         let identity = loginIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -283,6 +295,58 @@ public struct ConnectedAccount: Codable, Identifiable, Hashable {
         if method.isEmpty || method.caseInsensitiveCompare("Email") == .orderedSame { return identity.isEmpty ? nil : identity }
         if identity.isEmpty { return method }
         return "\(method) · \(identity)"
+    }
+    public var trimmedLoginIdentity: String? {
+        let value = loginIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? nil : value
+    }
+    public var trimmedBillingPlatform: String? {
+        let value = billingPlatform?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? nil : value
+    }
+    public var trimmedBillingIdentity: String? {
+        let value = billingIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return value.isEmpty ? nil : value
+    }
+    /// True when the account explicitly tracks a separate billing owner/Apple ID from its sign-in identity.
+    public var hasSplitIdentity: Bool {
+        guard let login = trimmedLoginIdentity, let biller = trimmedBillingIdentity else { return false }
+        return login.caseInsensitiveCompare(biller) != .orderedSame
+    }
+    /// Readable billing rail summary, e.g. "Apple App Store · kennykankush@gmail.com".
+    public var billingDisplay: String? {
+        let platform = trimmedBillingPlatform
+        let biller = trimmedBillingIdentity
+        switch (platform, biller) {
+        case (let p?, let b?): return "\(p) · \(b)"
+        case (let p?, nil): return p
+        case (nil, let b?): return b
+        case (nil, nil): return nil
+        }
+    }
+    public var explicitTags: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in tags ?? [] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result
+    }
+    /// Explicit tags when assigned, otherwise sensible stack defaults inferred from the service type.
+    public var effectiveTags: [String] {
+        let explicit = explicitTags
+        return explicit.isEmpty ? AccountTag.defaultTags(for: integrationID) : explicit
+    }
+    public var hasExplicitTags: Bool { !explicitTags.isEmpty }
+    public var resolvedBillingPlatform: String {
+        if let explicit = trimmedBillingPlatform { return explicit }
+        switch Catalogue.integration(integrationID)?.billing {
+        case .prepaid: return BillingRail.prepaidConsole.rawValue
+        case .payAsYouGo: return BillingRail.directStripe.rawValue
+        case .allowance, .subscription, .none: return BillingRail.directStripe.rawValue
+        }
     }
 }
 
@@ -567,6 +631,8 @@ public struct PersistentState: Codable, Equatable {
     public var newsFeeds: Bool?
     public var newModels: Bool?
     public var modelsCheckedAt: Date?
+    /// User-created custom stack tags shown as Tag Islands in the Account Graph.
+    public var customTags: [String]?
     public init() {}
 }
 

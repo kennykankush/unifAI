@@ -62,12 +62,28 @@ public final class AppStore: ObservableObject {
         let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return nil }
         guard value.count <= maxLength, value.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
-            throw ValidationError.message("Enter a single-line sign-in email, handle or method.")
+            throw ValidationError.message("Enter a single-line email, handle, rail or tag.")
         }
         return value
     }
+    private func cleanTags(_ raw: [String]?) throws -> [String]? {
+        guard let raw else { return nil }
+        var seen = Set<String>()
+        var cleaned: [String] = []
+        for item in raw {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            guard trimmed.count <= 40, trimmed.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else {
+                throw ValidationError.message("Tags must be single-line and 40 characters or fewer.")
+            }
+            if seen.insert(trimmed.lowercased()).inserted { cleaned.append(trimmed) }
+        }
+        return cleaned.isEmpty ? nil : cleaned
+    }
     public func addAccount(integrationID: String, label: String, billingScope: String, mode: ConnectionMode, credential: String = "",
-                           loginIdentity: String? = nil, loginMethod: String? = nil) throws {
+                           loginIdentity: String? = nil, loginMethod: String? = nil,
+                           billingPlatform: String? = nil, billingIdentity: String? = nil,
+                           tags: [String]? = nil, notes: String? = nil) throws {
         guard loadFailure == nil else { throw ValidationError.message("Repair the saved data before adding an account.") }
         guard let integration = Catalogue.integration(integrationID), integration.category != .discovery, integration.category != .development else {
             throw ValidationError.message("Choose a financial service from the catalogue.")
@@ -76,6 +92,10 @@ public final class AppStore: ObservableObject {
         let owner = billingScope.trimmingCharacters(in: .whitespacesAndNewlines)
         let identity = try cleanLoginField(loginIdentity)
         let method = try cleanLoginField(loginMethod, maxLength: 60)
+        let platform = try cleanLoginField(billingPlatform, maxLength: 80)
+        let biller = try cleanLoginField(billingIdentity)
+        let cleanedTags = try cleanTags(tags)
+        let cleanedNotes = try cleanLoginField(notes, maxLength: 300)
         guard !name.isEmpty else { throw ValidationError.message("Give this account a label.") }
         guard !state.accounts.contains(where: { $0.integrationID == integrationID && $0.label.caseInsensitiveCompare(name) == .orderedSame }) else {
             throw ValidationError.message("An account with this label already exists for this service.")
@@ -92,7 +112,9 @@ public final class AppStore: ObservableObject {
         }
         let storesCredential = mode == .live && integration.needsCredential
         let account = ConnectedAccount(integrationID: integrationID, label: name, billingScope: owner, mode: mode,
-                                       loginIdentity: identity, loginMethod: method)
+                                       loginIdentity: identity, loginMethod: method,
+                                       billingPlatform: platform, billingIdentity: biller,
+                                       tags: cleanedTags, notes: cleanedNotes)
         if storesCredential { try vault.write(try validateCredential(credential), accountID: account.id) }
         do { try change { $0.accounts.append(account) } }
         catch {
@@ -102,7 +124,9 @@ public final class AppStore: ObservableObject {
         followWalletRepositories()
     }
     public func updateAccount(_ id: UUID, label: String, credential: String,
-                              loginIdentity: String?? = nil, loginMethod: String?? = nil) throws {
+                              loginIdentity: String?? = nil, loginMethod: String?? = nil,
+                              billingPlatform: String?? = nil, billingIdentity: String?? = nil,
+                              tags: [String]?? = nil, notes: String?? = nil) throws {
         guard let account = state.accounts.first(where: { $0.id == id }), !refreshingAccounts.contains(id), loadFailure == nil else {
             throw ValidationError.message("Wait for the account refresh to finish, then try again.")
         }
@@ -112,6 +136,10 @@ public final class AppStore: ObservableObject {
         }
         let parsedIdentity: String?? = try loginIdentity.map { try cleanLoginField($0) }
         let parsedMethod: String?? = try loginMethod.map { try cleanLoginField($0, maxLength: 60) }
+        let parsedPlatform: String?? = try billingPlatform.map { try cleanLoginField($0, maxLength: 80) }
+        let parsedBiller: String?? = try billingIdentity.map { try cleanLoginField($0) }
+        let parsedTags: [String]?? = try tags.map { try cleanTags($0) }
+        let parsedNotes: String?? = try notes.map { try cleanLoginField($0, maxLength: 300) }
         let replacing = account.mode == .live && !credential.isEmpty && Catalogue.integration(account.integrationID)?.needsCredential != false
         let previous = replacing ? try vault.read(accountID: id) : nil
         if replacing { try vault.write(try validateCredential(credential), accountID: id) }
@@ -121,6 +149,10 @@ public final class AppStore: ObservableObject {
                 next.accounts[index].label = name
                 if let parsedIdentity { next.accounts[index].loginIdentity = parsedIdentity }
                 if let parsedMethod { next.accounts[index].loginMethod = parsedMethod }
+                if let parsedPlatform { next.accounts[index].billingPlatform = parsedPlatform }
+                if let parsedBiller { next.accounts[index].billingIdentity = parsedBiller }
+                if let parsedTags { next.accounts[index].tags = parsedTags }
+                if let parsedNotes { next.accounts[index].notes = parsedNotes }
                 if replacing { next.accounts[index].lastError = nil; next.accounts[index].lastAttempt = nil }
             }
         } catch {
@@ -129,6 +161,83 @@ public final class AppStore: ObservableObject {
                 else { try? vault.delete(accountID: id) }
             }
             throw error
+        }
+    }
+
+    public func setAccountTags(_ id: UUID, tags: [String]) throws {
+        let cleaned = try cleanTags(tags)
+        try change { next in
+            guard let index = next.accounts.firstIndex(where: { $0.id == id }) else { return }
+            next.accounts[index].tags = cleaned
+        }
+    }
+
+    public func toggleAccountTag(_ id: UUID, tag: String) throws {
+        guard let account = state.accounts.first(where: { $0.id == id }) else { return }
+        let trimmed = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var current = account.hasExplicitTags ? account.explicitTags : account.effectiveTags
+        if let idx = current.firstIndex(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            current.remove(at: idx)
+        } else {
+            current.append(trimmed)
+        }
+        try setAccountTags(id, tags: current)
+    }
+
+    /// Moves a wallet's primary Tag Island assignment (used by drag-and-drop in the Account Graph).
+    public func moveAccountToTag(_ id: UUID, targetTag: String) throws {
+        guard let account = state.accounts.first(where: { $0.id == id }) else { return }
+        let trimmed = targetTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let existing = account.hasExplicitTags ? account.explicitTags : account.effectiveTags
+        let secondary = existing.dropFirst().filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
+        try setAccountTags(id, tags: [trimmed] + secondary)
+    }
+
+    public func updateAccountWiring(_ id: UUID, loginIdentity: String?, loginMethod: String?,
+                                    billingPlatform: String?, billingIdentity: String?, notes: String? = nil) throws {
+        let identity = try cleanLoginField(loginIdentity)
+        let method = try cleanLoginField(loginMethod, maxLength: 60)
+        let platform = try cleanLoginField(billingPlatform, maxLength: 80)
+        let biller = try cleanLoginField(billingIdentity)
+        let cleanedNotes = try cleanLoginField(notes, maxLength: 300)
+        try change { next in
+            guard let index = next.accounts.firstIndex(where: { $0.id == id }) else { return }
+            next.accounts[index].loginIdentity = identity
+            next.accounts[index].loginMethod = method
+            next.accounts[index].billingPlatform = platform
+            next.accounts[index].billingIdentity = biller
+            next.accounts[index].notes = cleanedNotes
+        }
+    }
+
+    public func applyDefaultTagsToUntagged() throws {
+        try change { next in
+            for i in next.accounts.indices where !next.accounts[i].hasExplicitTags {
+                next.accounts[i].tags = AccountTag.defaultTags(for: next.accounts[i].integrationID)
+            }
+        }
+    }
+
+    public func addCustomTag(_ raw: String) throws {
+        guard let trimmed = try cleanLoginField(raw, maxLength: 40) else {
+            throw ValidationError.message("Enter a tag name.")
+        }
+        try change { next in
+            var tags = next.customTags ?? []
+            if !tags.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) &&
+               AccountTag.preset(named: trimmed) == nil {
+                tags.append(trimmed)
+                next.customTags = tags
+            }
+        }
+    }
+
+    public func removeCustomTag(_ tag: String) throws {
+        try change { next in
+            next.customTags?.removeAll { $0.caseInsensitiveCompare(tag) == .orderedSame }
+            if next.customTags?.isEmpty == true { next.customTags = nil }
         }
     }
     /// Turns a live wallet into manual records, keeping its payments and schedules. For providers whose

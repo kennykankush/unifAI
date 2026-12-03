@@ -62,6 +62,24 @@ enum Palette {
         }
     }
     static func series(_ integrationID: String?) -> Color { brand(integrationID)[1] }
+
+    /// Consistent accent color for each stack tag island and chip.
+    static func tagColor(_ name: String) -> Color {
+        switch AccountTag.preset(named: name) {
+        case .aiBrain: return hex(0x9D87FF)
+        case .aiDevTools: return Color(nsColor: dynamic(rgb(0x2E8B1F), rgb(0xC8F542)))
+        case .modelAPI: return hex(0x5EA0FF)
+        case .cloudInfra: return hex(0x2FD9A0)
+        case .mcpTools: return hex(0xFFA53D)
+        case .mediaGen: return hex(0xEE9466)
+        case .work: return hex(0x8C95A6)
+        case .personal: return hex(0xC5B0F4)
+        case .none:
+            let palette: [UInt32] = [0x9D87FF, 0x5EA0FF, 0x2FD9A0, 0xFFA53D, 0xEE9466]
+            let hash = name.lowercased().unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xFFFF }
+            return hex(palette[hash % palette.count])
+        }
+    }
 }
 
 // MARK: - Logos
@@ -125,6 +143,7 @@ enum Logos {
         case "papers": return "doc.text"
         case "newsletters": return "envelope"
         case "zed", "continue": return "chevron.left.forwardslash.chevron.right"
+        case "mcp-service": return "puzzlepiece.extension"
         case "custom": return "plus.square.dashed"
         case "hetzner", "other-cloud": return "server.rack"
         case "fly", "render", "netlify": return "cloud"

@@ -64,7 +64,8 @@ struct WalletDetail: View {
                     LogoCircle(integrationID: account.integrationID, size: 42, onColor: true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(name).font(.system(size: 17, weight: .bold))
-                        Text([account.label, account.billingScope, account.loginDisplay ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 12, weight: .medium)).opacity(0.8)
+                        Text([account.label, account.billingScope, account.loginDisplay ?? "", account.billingDisplay.map { "Billed: \($0)" } ?? ""].filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.system(size: 12, weight: .medium)).opacity(0.85).lineLimit(2)
                     }
                     Spacer()
                     if account.mode == .live {
@@ -105,6 +106,10 @@ struct WalletDetail: View {
                 }
                 HStack(spacing: 8) {
                     if let observed = account.snapshot?.observedAt { GlassChip(text: "Updated \(observed.formatted(.relative(presentation: .named)))", dot: Palette.lime) }
+                    if account.hasSplitIdentity { GlassChip(text: "Split Billing", dot: Palette.warning) }
+                    ForEach(account.effectiveTags.prefix(3), id: \.self) { tag in
+                        GlassChip(text: tag, dot: Palette.tagColor(tag))
+                    }
                     if let spikes = account.snapshot?.anomalies, !spikes.isEmpty { GlassChip(text: spikes.count == 1 ? "1 cost spike" : "\(spikes.count) cost spikes", dot: Palette.warning) }
                     if let error = account.lastError { GlassChip(text: "Failed", dot: Palette.negative).help(error) }
                 }

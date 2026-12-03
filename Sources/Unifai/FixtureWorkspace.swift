@@ -28,43 +28,73 @@ enum FixtureWorkspace {
     }
     @MainActor static func prepare(_ store: AppStore, vault: MemoryVault) throws {
         if store.state.accounts.isEmpty && store.state.payments.isEmpty && store.state.repositories.isEmpty {
-            try store.addAccount(integrationID: "openrouter", label: "Personal", billingScope: "Personal billing", mode: .live, credential: "fixture-valid")
-            try store.addAccount(integrationID: "openrouter", label: "Experiments", billingScope: "Experiment billing", mode: .live, credential: "fixture-valid")
-            try store.addAccount(integrationID: "deepseek", label: "Personal", billingScope: "DeepSeek personal", mode: .live, credential: "fixture-valid")
-            try store.addAccount(integrationID: "chatgpt", label: "Personal subscription", billingScope: "Shared with Codex", mode: .manual)
+            try store.addAccount(integrationID: "openrouter", label: "Personal", billingScope: "Personal billing", mode: .live, credential: "fixture-valid",
+                                 loginIdentity: "dev@example.invalid", loginMethod: "Email", billingPlatform: BillingRail.prepaidConsole.rawValue,
+                                 tags: [AccountTag.modelAPI.rawValue, AccountTag.aiDevTools.rawValue])
+            try store.addAccount(integrationID: "deepseek", label: "Personal", billingScope: "DeepSeek personal", mode: .live, credential: "fixture-valid",
+                                 loginIdentity: "dev@example.invalid", loginMethod: "Email", billingPlatform: BillingRail.prepaidConsole.rawValue,
+                                 tags: [AccountTag.modelAPI.rawValue])
+            try store.addAccount(integrationID: "chatgpt", label: "Personal subscription", billingScope: "Shared with Codex", mode: .manual,
+                                 loginIdentity: "brain@example.invalid", loginMethod: "Google", billingPlatform: BillingRail.directStripe.rawValue,
+                                 tags: [AccountTag.aiBrain.rawValue])
             try store.savePayment(.init(accountID: store.state.accounts[0].id, description: "OpenRouter credit purchase", kind: .topUp, money: Money(100, "USD"), paidAt: .now.addingTimeInterval(-86400 * 10), reference: "SYNTHETIC-001"))
-            try store.savePayment(.init(accountID: store.state.accounts[3].id, description: "ChatGPT subscription", kind: .subscription, money: Money(20, "USD"), paidAt: .now.addingTimeInterval(-86400 * 5), reference: "SYNTHETIC-002"))
-            try store.savePayment(.init(accountID: store.state.accounts[2].id, description: "DeepSeek credit purchase", kind: .topUp, money: Money(100, "CNY"), paidAt: .now.addingTimeInterval(-86400 * 2), reference: "SYNTHETIC-003"))
-            try store.saveSubscription(.init(accountID: store.state.accounts[3].id, name: "ChatGPT", price: Money(20, "USD"), cadence: .monthly, nextRenewal: .now.addingTimeInterval(86400 * 25)))
+            try store.savePayment(.init(accountID: store.state.accounts[2].id, description: "ChatGPT subscription", kind: .subscription, money: Money(20, "USD"), paidAt: .now.addingTimeInterval(-86400 * 5), reference: "SYNTHETIC-002"))
+            try store.savePayment(.init(accountID: store.state.accounts[1].id, description: "DeepSeek credit purchase", kind: .topUp, money: Money(100, "CNY"), paidAt: .now.addingTimeInterval(-86400 * 2), reference: "SYNTHETIC-003"))
+            try store.saveSubscription(.init(accountID: store.state.accounts[2].id, name: "ChatGPT Plus", price: Money(20, "USD"), cadence: .monthly, nextRenewal: .now.addingTimeInterval(86400 * 25)))
             try store.addRepository("example/ai-hub", includePrereleases: false)
         }
         // Added separately so existing synthetic workspaces gain the OpenAI connectors too.
         if !store.state.accounts.contains(where: { $0.integrationID == "codex" }) {
-            try store.addAccount(integrationID: "codex", label: "Personal", billingScope: "ChatGPT Plus", mode: .live)
+            try store.addAccount(integrationID: "codex", label: "Personal", billingScope: "ChatGPT Plus", mode: .live,
+                                 loginIdentity: "brain@example.invalid", loginMethod: "Google", billingPlatform: BillingRail.directStripe.rawValue,
+                                 tags: [AccountTag.aiBrain.rawValue, AccountTag.aiDevTools.rawValue])
         }
         if !store.state.accounts.contains(where: { $0.integrationID == "claude-subscription" }) {
-            try store.addAccount(integrationID: "claude-subscription", label: "Personal", billingScope: "Claude subscription", mode: .live)
+            try store.addAccount(integrationID: "claude-subscription", label: "Personal", billingScope: "Claude subscription", mode: .live,
+                                 loginIdentity: "brain@example.invalid", loginMethod: "Google",
+                                 billingPlatform: BillingRail.appleAppStore.rawValue, billingIdentity: "dev@example.invalid",
+                                 tags: [AccountTag.aiBrain.rawValue, AccountTag.aiDevTools.rawValue])
+        }
+        if !store.state.accounts.contains(where: { $0.integrationID == "grok-subscription" }) {
+            try store.addAccount(integrationID: "grok-subscription", label: "Grok Bot", billingScope: "Apple IAP", mode: .manual,
+                                 loginIdentity: "@example_dev", loginMethod: "X",
+                                 billingPlatform: BillingRail.appleAppStore.rawValue, billingIdentity: "dev@example.invalid",
+                                 tags: [AccountTag.aiBrain.rawValue])
+            if let grok = store.state.accounts.first(where: { $0.integrationID == "grok-subscription" }) {
+                try store.saveSubscription(.init(accountID: grok.id, name: "SuperGrok", price: Money(30, "USD"), cadence: .monthly, nextRenewal: .now.addingTimeInterval(86400 * 14)))
+            }
         }
         if !store.state.accounts.contains(where: { $0.integrationID == "azure-subscription" }) {
-            try store.addAccount(integrationID: "azure-subscription", label: "Personal", billingScope: "Azure subscription", mode: .live)
-        }
-        if !store.state.accounts.contains(where: { $0.integrationID == "claude-api" }) {
-            try store.addAccount(integrationID: "claude-api", label: "Console", billingScope: "Synthetic Claude organization", mode: .live, credential: "fixture-valid")
-        }
-        if !store.state.accounts.contains(where: { $0.integrationID == "openai-api" }) {
-            try store.addAccount(integrationID: "openai-api", label: "Side projects", billingScope: "Synthetic organization", mode: .live, credential: "fixture-valid")
+            try store.addAccount(integrationID: "azure-subscription", label: "Work", billingScope: "Azure subscription", mode: .live,
+                                 loginIdentity: "work@example.invalid", loginMethod: "Microsoft", billingPlatform: BillingRail.employerOrg.rawValue,
+                                 tags: [AccountTag.cloudInfra.rawValue, AccountTag.work.rawValue])
         }
         if !store.state.accounts.contains(where: { $0.integrationID == "vercel" }) {
-            try store.addAccount(integrationID: "vercel", label: "Demo team", billingScope: "Synthetic Vercel team", mode: .live, credential: "fixture-valid")
+            try store.addAccount(integrationID: "vercel", label: "Demo team", billingScope: "Synthetic Vercel team", mode: .live, credential: "fixture-valid",
+                                 loginIdentity: "dev@example.invalid", loginMethod: "GitHub", billingPlatform: BillingRail.directStripe.rawValue,
+                                 tags: [AccountTag.cloudInfra.rawValue])
         }
         if !store.state.accounts.contains(where: { $0.integrationID == "xai" }) {
-            try store.addAccount(integrationID: "xai", label: "Console", billingScope: "Synthetic xAI team", mode: .live, credential: "fixture-valid", loginIdentity: "dev@example.invalid", loginMethod: "Email")
+            try store.addAccount(integrationID: "xai", label: "Console", billingScope: "Synthetic xAI team", mode: .live, credential: "fixture-valid",
+                                 loginIdentity: "dev@example.invalid", loginMethod: "Email", billingPlatform: BillingRail.prepaidConsole.rawValue,
+                                 tags: [AccountTag.modelAPI.rawValue])
         }
         if !store.state.accounts.contains(where: { $0.integrationID == "x-api" }) {
-            try store.addAccount(integrationID: "x-api", label: "Developer App", billingScope: "Synthetic X developer", mode: .live, credential: "fixture-valid", loginIdentity: "@example_dev", loginMethod: "X")
+            try store.addAccount(integrationID: "x-api", label: "Developer App", billingScope: "Synthetic X developer", mode: .live, credential: "fixture-valid",
+                                 loginIdentity: "@example_dev", loginMethod: "X", billingPlatform: BillingRail.prepaidConsole.rawValue,
+                                 tags: [AccountTag.aiDevTools.rawValue, AccountTag.modelAPI.rawValue])
         }
-        for integration in ["github-billing", "cloudflare", "digitalocean", "supabase"] where !store.state.accounts.contains(where: { $0.integrationID == integration }) {
-            try store.addAccount(integrationID: integration, label: "Demo", billingScope: "Synthetic \(integration)", mode: .live, credential: "fixture-valid")
+        if !store.state.accounts.contains(where: { $0.integrationID == "mcp-service" }) {
+            try store.addAccount(integrationID: "mcp-service", label: "Refero MCP", billingScope: "Personal MCP", mode: .manual,
+                                 loginIdentity: "dev@example.invalid", loginMethod: "Email", billingPlatform: BillingRail.directStripe.rawValue,
+                                 tags: [AccountTag.aiDevTools.rawValue, AccountTag.mcpTools.rawValue])
+            if let mcp = store.state.accounts.first(where: { $0.integrationID == "mcp-service" }) {
+                try store.saveSubscription(.init(accountID: mcp.id, name: "Refero MCP", price: Money(17, "USD"), cadence: .monthly, nextRenewal: .now.addingTimeInterval(86400 * 19)))
+            }
+        }
+        if let claude = store.state.accounts.first(where: { $0.integrationID == "claude-subscription" }),
+           !store.state.subscriptions.contains(where: { $0.accountID == claude.id }) {
+            try store.saveSubscription(.init(accountID: claude.id, name: "Claude Max", price: Money(150, "SGD"), cadence: .monthly, nextRenewal: .now.addingTimeInterval(86400 * 6)))
         }
         // Synthetic monthly history so the demo shows a detected subscription.
         if let claude = store.state.accounts.first(where: { $0.integrationID == "claude-subscription" }),

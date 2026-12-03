@@ -4,12 +4,13 @@ import UniformTypeIdentifiers
 import UnifaiCore
 
 enum Destination: String, CaseIterable, Identifiable {
-    case today = "Today", accounts = "Accounts", payments = "Payments", subscriptions = "Subscriptions", timeline = "Timeline", catalogue = "Catalogue"
+    case today = "Today", accounts = "Accounts", graph = "Graph", payments = "Payments", subscriptions = "Subscriptions", timeline = "Timeline", catalogue = "Catalogue"
     var id: String { rawValue }
     var title: String {
         switch self {
         case .today: return "Overview"
         case .accounts: return "Wallets"
+        case .graph: return "Graph"
         case .catalogue: return "Connectors"
         default: return rawValue
         }
@@ -18,6 +19,7 @@ enum Destination: String, CaseIterable, Identifiable {
         switch self {
         case .today: return "square.grid.2x2.fill"
         case .accounts: return "wallet.pass.fill"
+        case .graph: return "point.3.connected.trianglepath.dotted"
         case .payments: return "arrow.left.arrow.right"
         case .subscriptions: return "calendar"
         case .timeline: return "waveform.path.ecg"
@@ -77,32 +79,45 @@ struct MainView: View {
         // Pages scroll under the floating bar, so the glass has colour to refract.
         ScrollViewReader { scroll in
         ZStack(alignment: .top) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 0) {
-                    if let error = store.loadFailure {
-                        InlineNotice(text: error)
-                        Button("Review Local Backups") { editor = .backups }.padding(.bottom, 18)
+            if destination == .graph {
+                AccountGraphView(
+                    openWallet: { editor = .wallet($0) },
+                    editAccount: { account in
+                        if let integration = Catalogue.integration(account.integrationID) {
+                            editor = .account(integration, account)
+                        }
+                    },
+                    addAccount: { destination = .catalogue }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if let error = store.loadFailure {
+                            InlineNotice(text: error)
+                            Button("Review Local Backups") { editor = .backups }.padding(.bottom, 18)
+                        }
+                        page
+                        footer
                     }
-                    page
-                    footer
+                    .padding(.horizontal, 40).padding(.top, 30).padding(.bottom, 28)
+                    .frame(maxWidth: 1240, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                 }
-                .padding(.horizontal, 40).padding(.top, 30).padding(.bottom, 28)
-                .frame(maxWidth: 1240, alignment: .leading)
-                .frame(maxWidth: .infinity)
+                .contentMargins(.top, FloatingBar.reserved, for: .scrollContent)
+                .contentMargins(.top, FloatingBar.reserved - 4, for: .scrollIndicators)
+                .defaultScrollAnchor(AppRuntime.initialScroll ?? .top)
+                .id(destination)
+                .transition(.identity)
+                .background(Palette.canvas)
+                // Soft edge: content fades as it slides under the bar instead of colliding with it.
+                // Solid above the bar so nothing peeks through the gap; a soft fade below it.
+                LinearGradient(stops: [.init(color: Palette.canvas, location: 0), .init(color: Palette.canvas, location: 0.16),
+                                       .init(color: Palette.canvas.opacity(0.7), location: 0.6), .init(color: Palette.canvas.opacity(0), location: 1)],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: FloatingBar.reserved + 18)
+                    .allowsHitTesting(false)
             }
-            .contentMargins(.top, FloatingBar.reserved, for: .scrollContent)
-            .contentMargins(.top, FloatingBar.reserved - 4, for: .scrollIndicators)
-            .defaultScrollAnchor(AppRuntime.initialScroll ?? .top)
-            .id(destination)
-            .transition(.identity)
-            .background(Palette.canvas)
-            // Soft edge: content fades as it slides under the bar instead of colliding with it.
-            // Solid above the bar so nothing peeks through the gap; a soft fade below it.
-            LinearGradient(stops: [.init(color: Palette.canvas, location: 0), .init(color: Palette.canvas, location: 0.16),
-                                   .init(color: Palette.canvas.opacity(0.7), location: 0.6), .init(color: Palette.canvas.opacity(0), location: 1)],
-                           startPoint: .top, endPoint: .bottom)
-                .frame(height: FloatingBar.reserved + 18)
-                .allowsHitTesting(false)
             topBar
         }
         .background(Palette.canvas)
@@ -179,6 +194,7 @@ struct MainView: View {
         switch destination {
         case .today: overview
         case .accounts: wallets
+        case .graph: EmptyView()
         case .payments: payments
         case .subscriptions: subscriptions
         case .catalogue: catalogue
@@ -440,7 +456,7 @@ struct MainView: View {
 
     @ViewBuilder private var primaryAction: some View {
         switch destination {
-        case .today, .accounts:
+        case .today, .accounts, .graph:
             Button { destination = .catalogue } label: { Label("Add Wallet", systemImage: "plus") }
                 .buttonStyle(PillButtonStyle(kind: .lime)).keyboardShortcut("n")
         case .payments:
@@ -910,7 +926,8 @@ struct MainView: View {
             if activeLogin == "All" { matchesLogin = true }
             else if activeLogin == "No login set" { matchesLogin = (account.loginIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty }
             else { matchesLogin = account.loginIdentity?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(activeLogin) == .orderedSame }
-            return matchesLogin && matches(account.label, account.billingScope, integrationName(account), account.loginIdentity ?? "", account.loginMethod ?? "")
+            return matchesLogin && matches(account.label, account.billingScope, integrationName(account), account.loginIdentity ?? "", account.loginMethod ?? "",
+                                           account.billingPlatform ?? "", account.billingIdentity ?? "", account.effectiveTags.joined(separator: " "))
         }
         let attention = store.state.accounts.filter(needsAttention).count
         return VStack(alignment: .leading, spacing: 0) {
@@ -946,6 +963,10 @@ struct MainView: View {
         var rows: [TileRow] = []
         if let login = account.loginDisplay {
             rows.append(TileRow(label: "Sign-in", value: login))
+        }
+        if let billing = account.billingDisplay {
+            rows.append(TileRow(label: account.hasSplitIdentity ? "Billed via (split)" : "Billed via", value: billing,
+                                tint: account.hasSplitIdentity ? Palette.warning : .primary))
         }
         guard let snapshot = account.snapshot else {
             rows.append(TileRow(label: "Status", value: account.mode == .manual ? "Manual records only" : "Refresh to read", tint: .secondary))
@@ -1013,6 +1034,22 @@ struct MainView: View {
                         Text(billing.rawValue).font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary).lineLimit(1)
                     }
                     moreMenu("Options for \(account.label)") { walletMenuItems(account) }
+                }
+                if !account.effectiveTags.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(account.effectiveTags, id: \.self) { tag in
+                                let tint = Palette.tagColor(tag)
+                                HStack(spacing: 5) {
+                                    Circle().fill(tint).frame(width: 5.5, height: 5.5)
+                                    Text(tag).font(.system(size: 10.5, weight: .semibold))
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .foregroundStyle(Color.primary.opacity(0.88))
+                                .background(Capsule().fill(tint.opacity(0.14)))
+                            }
+                        }
+                    }
                 }
                 // Every tile uses the same anatomy: up to three one-line rows in a fixed slot, then the
                 // footer. Long explanations live behind the info button, so text never stretches a tile.

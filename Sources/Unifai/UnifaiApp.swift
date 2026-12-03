@@ -83,6 +83,11 @@ struct UnifaiApp: App {
             WidgetPreviews.export(WidgetPublisher.snapshot(model), to: URL(fileURLWithPath: args[index + 1], isDirectory: true))
             exit(0)
         }
+        // Visual checks: capture the real SwiftUI Account Graph (dark & light) from an offscreen window, then exit.
+        if fixtureMode || channel == "dev", let index = args.firstIndex(of: "--export-graph"), args.indices.contains(index + 1) {
+            AppRuntime.exportGraphDirectory = URL(fileURLWithPath: args[index + 1], isDirectory: true)
+            AppRuntime.initialDestination = .graph
+        }
     }
     var body: some Scene {
         Window("Unifai", id: "main") {
@@ -117,6 +122,7 @@ struct MainWindowCommands: Commands {
     static var initialScroll: UnitPoint?
     static var initialWallet: UUID?
     static var initialBoard: Int?
+    static var exportGraphDirectory: URL?
 
     /// Development and demo builds only: `--test-click x,y` sends a click to the main window at a
     /// point measured from its top-left corner, through normal AppKit hit-testing, without moving
@@ -168,13 +174,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             companion = MenuBarController(store: store, fixtureMode: AppRuntime.fixtureMode)
             widgets = WidgetPublisher(store: store)
             AppRuntime.showCompanion = { [weak self] in self?.companion?.toggle() }
+            if let dir = AppRuntime.exportGraphDirectory {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
+                    Task { @MainActor in
+                        await self.captureGraphSnapshots(store: store, to: dir)
+                        NSApp.terminate(nil)
+                    }
+                }
+            }
         }
+    }
+    @MainActor
+    private func captureGraphSnapshots(store: AppStore, to directory: URL) async {
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        await store.refreshStaleAccounts()
+        try? await Task.sleep(for: .milliseconds(350))
+        let frame = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        func snapshot(destination: Destination, scheme: ColorScheme, appearance: NSAppearance.Name, filename: String) async {
+            AppRuntime.initialDestination = destination
+            NSApp.appearance = NSAppearance(named: appearance)
+            let win = NSWindow(contentRect: frame, styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
+            win.titleVisibility = .hidden
+            win.titlebarAppearsTransparent = true
+            win.appearance = NSAppearance(named: appearance)
+            let hosting = NSHostingView(rootView: MainView(fixtureMode: true).environmentObject(store).frame(width: 1440, height: 900).environment(\.colorScheme, scheme))
+            hosting.frame = frame
+            win.contentView = hosting
+            win.makeKeyAndOrderFront(nil)
+            hosting.layoutSubtreeIfNeeded()
+            win.displayIfNeeded()
+            try? await Task.sleep(for: .milliseconds(700))
+            hosting.layoutSubtreeIfNeeded()
+            win.displayIfNeeded()
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let data = rep.representation(using: .png, properties: [:]) {
+                    try? data.write(to: directory.appendingPathComponent(filename))
+                }
+            }
+            win.orderOut(nil)
+        }
+        await snapshot(destination: .graph, scheme: .dark, appearance: .darkAqua, filename: "graph-dark.png")
+        await snapshot(destination: .graph, scheme: .light, appearance: .aqua, filename: "graph-light.png")
+        NSApp.appearance = nil
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     /// Widget taps open unifai://<page> (unifai-dev:// for the dev build).
     func application(_ application: NSApplication, open urls: [URL]) {
         guard let host = urls.first?.host?.lowercased() else { return }
-        let destination: Destination? = ["payments": .payments, "wallets": .accounts, "timeline": .timeline, "subscriptions": .subscriptions, "overview": .today][host]
+        let destination: Destination? = ["payments": .payments, "wallets": .accounts, "graph": .graph, "timeline": .timeline, "subscriptions": .subscriptions, "overview": .today][host]
         AppRuntime.openMain?()
         if let destination { AppRuntime.navigate?(destination) }
     }

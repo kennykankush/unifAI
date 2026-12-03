@@ -18,6 +18,9 @@ public enum PaymentImport {
         public var accountLabel: String
         public var accountLabelSpecified: Bool = false
         public var reference: String
+        public var billingPlatform: String? = nil
+        public var billingIdentity: String? = nil
+        public var tags: [String]? = nil
     }
 
     public struct Summary: Equatable {
@@ -60,16 +63,28 @@ public enum PaymentImport {
             var createsWallet = false
             if let integration = row.integrationID {
                 let sameProvider = next.accounts.filter { $0.integrationID == integration }
-                let named = sameProvider.first { $0.label.caseInsensitiveCompare(row.accountLabel) == .orderedSame }
                 if !row.accountLabelSpecified, sameProvider.count > 1 {
                     throw ValidationError.message("Line \(row.line): more than one \(integration) wallet exists. Add account_label to choose the billing account. Nothing was imported.")
                 }
                 let providerName = Catalogue.integration(integration)?.name ?? integration
-                if let existing = row.accountLabelSpecified ? named : sameProvider.first {
+                if let existingIndex = row.accountLabelSpecified
+                    ? next.accounts.firstIndex(where: { $0.integrationID == integration && $0.label.caseInsensitiveCompare(row.accountLabel) == .orderedSame })
+                    : next.accounts.firstIndex(where: { $0.integrationID == integration }) {
+                    if next.accounts[existingIndex].trimmedBillingPlatform == nil, let bp = row.billingPlatform {
+                        next.accounts[existingIndex].billingPlatform = bp
+                    }
+                    if next.accounts[existingIndex].trimmedBillingIdentity == nil, let bi = row.billingIdentity {
+                        next.accounts[existingIndex].billingIdentity = bi
+                    }
+                    if !next.accounts[existingIndex].hasExplicitTags, let rowTags = row.tags, !rowTags.isEmpty {
+                        next.accounts[existingIndex].tags = rowTags
+                    }
+                    let existing = next.accounts[existingIndex]
                     accountID = existing.id
                     walletName = "\(providerName) · \(existing.label)"
                 } else {
-                    let created = ConnectedAccount(integrationID: integration, label: row.accountLabel, billingScope: "", mode: .manual)
+                    let created = ConnectedAccount(integrationID: integration, label: row.accountLabel, billingScope: "", mode: .manual,
+                                                   billingPlatform: row.billingPlatform, billingIdentity: row.billingIdentity, tags: row.tags)
                     next.accounts.append(created)
                     accountID = created.id
                     walletName = "\(providerName) · \(row.accountLabel)"
@@ -149,6 +164,7 @@ public enum PaymentImport {
         }
         let description = column("description"), kind = column("kind"), account = column("account")
         let label = column("account_label"), reference = column("reference")
+        let billingPlatformCol = column("billing_platform"), billingIdentityCol = column("billing_identity"), tagsCol = column("tags")
         let dayFormatter = DateFormatter()
         dayFormatter.locale = Locale(identifier: "en_US_POSIX"); dayFormatter.timeZone = .current; dayFormatter.dateFormat = "yyyy-MM-dd"
 
@@ -168,7 +184,12 @@ public enum PaymentImport {
             var integration: String?
             let accountText = value(account)
             if !accountText.isEmpty {
-                let aliases = ["gemini subscription": "gemini-consumer", "google ai": "gemini-consumer", "grok": "grok-subscription", "supergrok": "grok-subscription", "grok premium": "grok-subscription", "grok bot": "grok-subscription"]
+                let aliases = [
+                    "gemini subscription": "gemini-consumer", "google ai": "gemini-consumer", "google one": "gemini-consumer",
+                    "grok": "grok-subscription", "supergrok": "grok-subscription", "grok premium": "grok-subscription", "grok bot": "grok-subscription",
+                    "claude code": "claude-subscription", "claude max": "claude-subscription", "claude pro": "claude-subscription",
+                    "refero mcp": "mcp-service", "mcp": "mcp-service", "together ai": "together"
+                ]
                 let aliasID = aliases[accountText.lowercased()]
                 guard let match = Catalogue.integrations.first(where: { $0.id.caseInsensitiveCompare(aliasID ?? accountText) == .orderedSame || $0.name.caseInsensitiveCompare(accountText) == .orderedSame }) else {
                     throw ValidationError.message("Line \(line): \(accountText) is not a service in the catalogue.")
@@ -176,11 +197,19 @@ public enum PaymentImport {
                 integration = match.id
             }
             let name = value(description)
+            let bp = value(billingPlatformCol)
+            let bi = value(billingIdentityCol)
+            let parsedTags = value(tagsCol).split(whereSeparator: { $0 == ";" || $0 == "|" })
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
             // Noon local time keeps the calendar day stable across time zones.
             rows.append(Row(line: line, paidAt: day.addingTimeInterval(12 * 3600), description: name.isEmpty ? "Imported payment" : name,
                             money: Money(number, code), kind: paymentKind, integrationID: integration,
                             accountLabel: value(label).isEmpty ? "Personal" : value(label),
-                            accountLabelSpecified: !value(label).isEmpty, reference: value(reference)))
+                            accountLabelSpecified: !value(label).isEmpty, reference: value(reference),
+                            billingPlatform: bp.isEmpty ? nil : bp,
+                            billingIdentity: bi.isEmpty ? nil : bi,
+                            tags: parsedTags.isEmpty ? nil : parsedTags))
         }
         guard !rows.isEmpty else { throw ValidationError.message("The file has a header but no payments.") }
         return rows

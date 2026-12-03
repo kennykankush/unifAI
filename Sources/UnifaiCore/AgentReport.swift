@@ -26,6 +26,10 @@ public enum AgentReport {
         public var label: String
         public var billingOwner: String?
         public var loginAccount: String?
+        public var billingPlatform: String?
+        public var billingIdentity: String?
+        public var splitBilling: Bool?
+        public var tags: [String]?
         public var mode: String
         public var creditRemaining: [Amount]
         public var details: [String: Amount]
@@ -109,7 +113,10 @@ public enum AgentReport {
     static func matches(_ account: ConnectedAccount, _ filter: String?) -> Bool {
         guard let filter = filter?.trimmingCharacters(in: .whitespaces), !filter.isEmpty else { return true }
         let name = Catalogue.integration(account.integrationID)?.name ?? ""
-        return [account.integrationID, name, account.label, account.billingScope, account.loginIdentity ?? "", account.loginMethod ?? ""].contains { $0.localizedCaseInsensitiveContains(filter) }
+        let fields = [account.integrationID, name, account.label, account.billingScope,
+                      account.loginIdentity ?? "", account.loginMethod ?? "",
+                      account.billingPlatform ?? "", account.billingIdentity ?? ""] + account.effectiveTags
+        return fields.contains { $0.localizedCaseInsensitiveContains(filter) }
     }
 
     public static func balances(_ state: PersistentState, provider: String? = nil, now: Date = .now) -> [Balance] {
@@ -126,6 +133,10 @@ public enum AgentReport {
                 label: account.label,
                 billingOwner: account.billingScope.isEmpty ? nil : account.billingScope,
                 loginAccount: account.loginDisplay,
+                billingPlatform: account.trimmedBillingPlatform,
+                billingIdentity: account.trimmedBillingIdentity,
+                splitBilling: account.hasSplitIdentity ? true : nil,
+                tags: account.effectiveTags,
                 mode: account.mode.rawValue,
                 creditRemaining: snapshot?.balances.map(Amount.init) ?? [],
                 details: Dictionary(snapshot?.details.map { ($0.label, Amount($0.value)) } ?? [], uniquingKeysWith: { first, _ in first }),

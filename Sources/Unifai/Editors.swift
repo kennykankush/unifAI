@@ -29,6 +29,11 @@ struct AccountEditor: View {
     @State private var mode: ConnectionMode
     @State private var loginIdentity: String
     @State private var loginMethod: String
+    @State private var billingPlatform: String
+    @State private var billingIdentity: String
+    @State private var selectedTags: [String]
+    @State private var customTagInput = ""
+    @State private var notes: String
     @State private var credential = ""
     @State private var vercelTeamID = ""
     @State private var error: String?
@@ -43,12 +48,16 @@ struct AccountEditor: View {
         _mode = State(initialValue: account?.mode ?? (integration.status == .ready ? .live : .manual))
         _loginIdentity = State(initialValue: account?.loginIdentity ?? "")
         _loginMethod = State(initialValue: account?.loginMethod ?? "")
+        _billingPlatform = State(initialValue: account?.billingPlatform ?? "")
+        _billingIdentity = State(initialValue: account?.billingIdentity ?? "")
+        _selectedTags = State(initialValue: account.map { $0.hasExplicitTags ? $0.explicitTags : $0.effectiveTags } ?? AccountTag.defaultTags(for: integration.id))
+        _notes = State(initialValue: account?.notes ?? "")
         _alertBelow = State(initialValue: account?.lowBalanceAlert.map { "\($0)" } ?? "")
     }
     private var savedIdentities: [String] {
         var seen = Set<String>()
         var result: [String] = []
-        for raw in store.state.accounts.compactMap(\.loginIdentity) {
+        for raw in store.state.accounts.flatMap({ [$0.loginIdentity, $0.billingIdentity] }).compactMap({ $0 }) {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
             result.append(trimmed)
@@ -85,6 +94,59 @@ struct AccountEditor: View {
                     }
                 }
             } footer: { Text("Optional. Tracks which email, handle or login owns this account so you can filter wallets by identity. Stored locally on this Mac — never enter a password.") }
+            Section {
+                Picker("Billing Rail", selection: $billingPlatform) {
+                    Text("Default / Auto").tag("")
+                    ForEach(BillingRail.allCases) { Text($0.rawValue).tag($0.rawValue) }
+                    if !billingPlatform.isEmpty && BillingRail.preset(named: billingPlatform) == nil {
+                        Text(billingPlatform).tag(billingPlatform)
+                    }
+                }
+                TextField("Billing Email or Apple ID", text: $billingIdentity, prompt: Text("Leave blank if same as sign-in"))
+                if !savedIdentities.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            Text("Reuse:").font(.caption).foregroundStyle(.secondary)
+                            ForEach(savedIdentities.prefix(6), id: \.self) { saved in
+                                Button(saved) { billingIdentity = saved }
+                                    .buttonStyle(.bordered).controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+                TextField("Note", text: $notes, prompt: Text("Optional local note (e.g. Apple Family plan, promo credits)"))
+            } header: { Text("Billing Rail & Payer") } footer: { Text("Use this when a different account pays than the one you sign in with — for example, subscribing to Claude Code through Apple App Store under another Apple ID.") }
+            Section {
+                let tagOptions = AccountGraph.allAvailableTags(in: store.state)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 6)], alignment: .leading, spacing: 6) {
+                    ForEach(tagOptions, id: \.self) { tag in
+                        let isOn = selectedTags.contains { $0.caseInsensitiveCompare(tag) == .orderedSame }
+                        let tint = Palette.tagColor(tag)
+                        Button {
+                            if let idx = selectedTags.firstIndex(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
+                                selectedTags.remove(at: idx)
+                            } else {
+                                selectedTags.append(tag)
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Circle().fill(isOn ? tint : Color.secondary.opacity(0.4)).frame(width: 6, height: 6)
+                                Text(tag).font(.system(size: 11.5, weight: .semibold)).lineLimit(1)
+                            }
+                            .padding(.horizontal, 8).frame(maxWidth: .infinity, minHeight: 26, alignment: .leading)
+                            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(isOn ? tint.opacity(0.18) : Palette.raised))
+                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(isOn ? tint.opacity(0.45) : Palette.border, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("Add custom tag", text: $customTagInput, prompt: Text("e.g. Research, Client A"))
+                        .onSubmit { appendCustomTag() }
+                    Button("Add") { appendCustomTag() }
+                        .disabled(customTagInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            } header: { Text("Stack Tags") } footer: { Text("The first selected tag sets this wallet’s primary island in the Account Graph.") }
             if mode == .live && !integration.needsCredential {
                 Section {
                     Label(localToolTitle, systemImage: "terminal")
@@ -160,6 +222,7 @@ struct AccountEditor: View {
         case "fireworks": return "Enter your Fireworks Account ID and API key from fireworks.ai. Unifai only sends GET /v1/accounts/{account_id}/billing/summary. To replace a key, enter both fields; leave both blank to keep it."
         case "stability": return "Create an API key at platform.stability.ai. Unifai only sends GET /v1/user/balance."
         case "cursor": return "Enter a Cursor Team/Enterprise Admin API key from Cursor Dashboard > Settings > Admin API. Unifai only sends POST /teams/spend and discards member identities. For personal Cursor Pro plans, switch Connection to Manual Records."
+        case "together": return "Create a Together AI API key at api.together.ai > Settings > API Keys. Unifai only sends GET /v1/billing/usage for the current UTC month."
         default: return "Unifai only sends GET /user/balance with the key you enter."
         }
     }
@@ -173,6 +236,15 @@ struct AccountEditor: View {
         default: return "GitHub username"
         }
     }
+    private func appendCustomTag() {
+        let trimmed = customTagInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if !selectedTags.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+            selectedTags.append(trimmed)
+        }
+        try? store.addCustomTag(trimmed)
+        customTagInput = ""
+    }
     private func save() {
         do {
             let savedCredential: String
@@ -183,7 +255,9 @@ struct AccountEditor: View {
             } else { savedCredential = credential }
             if let account {
                 try store.updateAccount(account.id, label: label, credential: savedCredential,
-                                        loginIdentity: .some(loginIdentity), loginMethod: .some(loginMethod))
+                                        loginIdentity: .some(loginIdentity), loginMethod: .some(loginMethod),
+                                        billingPlatform: .some(billingPlatform), billingIdentity: .some(billingIdentity),
+                                        tags: .some(selectedTags), notes: .some(notes))
                 let threshold = alertBelow.trimmingCharacters(in: .whitespaces)
                 if threshold.isEmpty { try store.setLowBalanceAlert(account.id, below: nil) }
                 else {
@@ -193,7 +267,9 @@ struct AccountEditor: View {
             }
             else {
                 try store.addAccount(integrationID: integration.id, label: label, billingScope: owner, mode: mode,
-                                     credential: savedCredential, loginIdentity: loginIdentity, loginMethod: loginMethod)
+                                     credential: savedCredential, loginIdentity: loginIdentity, loginMethod: loginMethod,
+                                     billingPlatform: billingPlatform, billingIdentity: billingIdentity,
+                                     tags: selectedTags, notes: notes)
             }
             credential = ""; dismiss()
         } catch { self.error = error.localizedDescription }

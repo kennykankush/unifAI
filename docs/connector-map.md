@@ -18,6 +18,7 @@ Updated 2026-11-01. The proposed 105 manual catalogue additions were removed. Th
 | Stability AI | `GET /v1/user/balance` (`api.stability.ai`) | Live remaining `CREDITS` balance with approximate USD reference (`100 credits = $1`) | Bearer API key. Credits remain separate from cash paid. |
 | Fireworks AI | `GET /v1/accounts/{account_id}/billing/summary` (`api.fireworks.ai`) | Month-to-date UTC cost, service/model breakdown and daily cost bars | Account ID and Bearer API key. Decodes `{currencyCode, units, nanos}` line items and daily usage buckets. Invoices stay separate until imported. |
 | Cursor (Team Admin) | `POST /teams/spend` (`api.cursor.com`) | Current billing-cycle aggregated team on-demand spend, overall cycle spend and fast premium request count | Team/Enterprise Admin API key (HTTP Basic Auth `key:`). Member names and emails are discarded. Individual Cursor Pro plans have no billing API and use Manual Records. |
+| Together AI | `GET /v1/billing/usage` (`api.together.ai`) | Month-to-date UTC cost by product, day and credit tier (`PREPAID`, `CREDIT`, `POSTPAID`) | Bearer API key (organization billing usage API beta). Cursor-paginated up to 8 pages; does not return remaining prepaid balance. |
 
 These are network-enabled connectors in the development build. Enter credentials through Add Account, then Refresh. Tokens stay in per-account Keychain entries. Testing used synthetic responses; no personal/work provider credentials were read or used during development.
 
@@ -56,6 +57,7 @@ No new manual entries were added in this correction. Pre-existing manual service
 - [Stability AI User Balance API](https://platform.stability.ai/docs/api-reference#tag/User/paths/~1v1~1user~1balance/get) (`GET /v1/user/balance`)
 - [Fireworks AI Billing Summary API](https://docs.fireworks.ai/api-reference/get-billing-summary) (`GET /v1/accounts/{account_id}/billing/summary`)
 - [Cursor Team Admin API](https://cursor.com/docs/account/teams/admin-api) (`POST /teams/spend`)
+- [Together AI Billing Usage API](https://docs.together.ai/reference/billing-usage) (`GET /v1/billing/usage`)
 
 ## Remaining gaps
 
