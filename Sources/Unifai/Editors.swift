@@ -630,9 +630,17 @@ struct AccountEditor: View {
                     reference: $initialReference
                 )
 
-                Toggle("Auto-record future renewals when due", isOn: $autoRecord)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 10) {
+                    Text("On renewal day").font(.system(size: 11.5, weight: .semibold)).foregroundStyle(.secondary)
+                    Spacer()
+                    SegmentedPills(options: [true, false], selection: $autoRecord) {
+                        $0 ? "Auto-record & verify" : "Ask me first"
+                    }
+                }
+                Text(autoRecord
+                     ? "Logs as Auto when due and asks you to confirm (pauses after 2 unconfirmed cycles to stop ghost charges)."
+                     : "Never fakes a charge — prompts you on renewal day to confirm payment or cancel.")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
             } else {
                 Text("Turn this on if you pay a recurring monthly or yearly price for this service. Leave off for one-off top-ups or free accounts.")
                     .font(.system(size: 12))
@@ -1306,9 +1314,14 @@ struct SubscriptionEditor: View {
                     }
                 }
 
-                SheetCard(eyebrow: "Automation & End Date") {
-                    Toggle("Record each renewal automatically when due", isOn: $autoRecord)
-                        .font(.system(size: 12.5, weight: .medium))
+                SheetCard(eyebrow: "Renewal Check-In & End Date") {
+                    HStack(spacing: 10) {
+                        Text("On renewal day").font(.system(size: 12.5, weight: .semibold))
+                        Spacer()
+                        SegmentedPills(options: [true, false], selection: $autoRecord) {
+                            $0 ? "Auto-record & verify" : "Ask me first"
+                        }
+                    }
                     Toggle("Cancel on a specific date", isOn: $hasEndDate)
                         .font(.system(size: 12.5, weight: .medium))
                         .onChange(of: hasEndDate) { _, on in if on && schedule?.endsOn == nil { endsOn = renewal } }
@@ -1322,8 +1335,8 @@ struct SubscriptionEditor: View {
                     Text(hasEndDate
                          ? "No renewal is recorded on or after the cancellation date; past payment history is always kept."
                          : autoRecord
-                         ? "On renewal day Unifai logs the charge as Auto and advances the schedule. Importing a receipt replaces Auto."
-                         : "Tracks expected renewal only; record each completed renewal manually.")
+                         ? "On renewal day Unifai logs the charge as Auto, advances the schedule, and caps unconfirmed Auto streaks at 2 cycles so cancelled plans never silently pile up."
+                         : "On renewal day Unifai asks “Have you paid?” — confirm in 1 click to log & advance, snooze, or cancel.")
                         .font(.system(size: 11.5)).foregroundStyle(.secondary)
                 }
             } else {

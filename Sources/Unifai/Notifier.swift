@@ -34,7 +34,16 @@ import UnifaiCore
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
-        guard let key = response.notification.request.content.userInfo["reviewMonth"] as? String,
+        let userInfo = response.notification.request.content.userInfo
+        if (userInfo["openSubscriptions"] as? Bool) == true {
+            await MainActor.run {
+                AppRuntime.openMain?()
+                AppRuntime.navigate?(.subscriptions)
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            return
+        }
+        guard let key = userInfo["reviewMonth"] as? String,
               let date = MonthlyReview.date(for: key) else { return }
         await MainActor.run {
             AppRuntime.pendingMonthlyReview = key
@@ -89,7 +98,51 @@ import UnifaiCore
         }
         notifyTimeline(state)
         notifyMonthlyReview(store)
+        notifyRenewalCheckIns(state)
         scheduleUpcoming(state)
+    }
+
+    /// Fires a local macOS check-in notification once per due/overdue manual renewal cycle or zombie auto alert.
+    private func notifyRenewalCheckIns(_ state: PersistentState) {
+        var sent = Set(defaults.stringArray(forKey: "notifiedRenewalCheckIns") ?? [])
+        var changed = false
+        for item in RenewalCheckIn.urgent(in: state) {
+            let cycleDay = item.schedule.nextRenewal.formatted(.iso8601.year().month().day())
+            let key: String
+            let title: String
+            let body: String
+            switch item.kind {
+            case .dueManual(let matched):
+                key = "checkin-due-\(item.schedule.id.uuidString)-\(cycleDay)"
+                if let matched {
+                    title = "Advance \(item.schedule.name) renewal?"
+                    body = "Found \(matched.money.plainText) already recorded. Open Subscriptions to advance to next month."
+                } else {
+                    title = "Have you paid for \(item.schedule.name)?"
+                    body = "Expected \(item.schedule.price.plainText) on \(item.schedule.nextRenewal.formatted(date: .abbreviated, time: .omitted)). Open Unifai to confirm or cancel."
+                }
+            case .zombieAuto(let payments):
+                key = "checkin-zombie-\(item.schedule.id.uuidString)-\(payments.count)"
+                title = "Still paying for \(item.schedule.name)?"
+                body = "\(payments.count) consecutive Auto charges haven't been confirmed. Open Unifai to confirm or pause."
+            case .unexpectedCharge(let payment):
+                key = "checkin-unexpected-\(item.schedule.id.uuidString)-\(payment.id.uuidString)"
+                title = "Charged while \(item.schedule.name) was paused"
+                body = "\(payment.money.plainText) was recorded on \(payment.paidAt.formatted(date: .abbreviated, time: .omitted)). Open Unifai to review."
+            case .recentAuto:
+                continue
+            }
+            guard !sent.contains(key) else { continue }
+            sent.insert(key)
+            changed = true
+            let content = UNMutableNotificationContent()
+            content.title = title; content.body = body; content.sound = .default
+            content.userInfo = ["openSubscriptions": true]
+            center.add(UNNotificationRequest(identifier: key, content: content, trigger: nil))
+        }
+        if changed {
+            defaults.set(Array(sent.sorted().suffix(250)), forKey: "notifiedRenewalCheckIns")
+        }
     }
 
     /// Early resets, free resets, cost spikes and reset posts, once each. Events already saved when

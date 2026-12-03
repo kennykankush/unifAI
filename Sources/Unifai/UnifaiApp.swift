@@ -280,6 +280,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             BatchWireSheet().environmentObject(store),
             size: NSSize(width: 820, height: 640), scheme: .dark, appearance: .darkAqua, filename: "batch-wire-dark.png"
         )
+        // Showcase the new Renewal Check-In cards (overdue manual + matched payment + zombie Auto guard)
+        let mcpAcct = store.state.accounts.first { $0.integrationID == "mcp-service" }
+        let claudeAcct = store.state.accounts.first { $0.integrationID == "claude-subscription" }
+        let grokAcct = store.state.accounts.first { $0.integrationID == "grok-subscription" }
+        let sampleSub1 = SubscriptionSchedule(accountID: mcpAcct?.id, name: "Refero MCP", price: Money(17, "USD"), cadence: .monthly, nextRenewal: Date.now.addingTimeInterval(-4 * 86400), autoRecord: false)
+        let sampleSub2 = SubscriptionSchedule(accountID: grokAcct?.id, name: "SuperGrok", price: Money(42, "SGD"), cadence: .monthly, nextRenewal: Date.now.addingTimeInterval(-2 * 86400), autoRecord: false)
+        let sampleSub3 = SubscriptionSchedule(accountID: claudeAcct?.id, name: "Claude Max 20x", price: Money(300, "SGD"), cadence: .monthly, nextRenewal: Date.now.addingTimeInterval(20 * 86400), autoRecord: true)
+        let sampleMatchedPay = PaymentRecord(accountID: mcpAcct?.id, description: "Refero MCP", kind: .subscription, money: Money(17, "USD"), paidAt: Date.now.addingTimeInterval(-86400))
+        let zombiePay1 = PaymentRecord(accountID: claudeAcct?.id, description: "Claude Max 20x", kind: .subscription, money: Money(300, "SGD"), paidAt: Date.now.addingTimeInterval(-35 * 86400), scheduleID: sampleSub3.id)
+        let zombiePay2 = PaymentRecord(accountID: claudeAcct?.id, description: "Claude Max 20x", kind: .subscription, money: Money(300, "SGD"), paidAt: Date.now.addingTimeInterval(-5 * 86400), scheduleID: sampleSub3.id)
+        let checkInItems: [RenewalCheckIn.Item] = [
+            .init(id: "qa-1", schedule: sampleSub1, account: mcpAcct, kind: .dueManual(matchedPayment: sampleMatchedPay), daysOverdue: 4, usageNote: "Used 14 times in the last 30 days", usageIsZero: false, billingHint: "Direct / Stripe"),
+            .init(id: "qa-2", schedule: sampleSub2, account: grokAcct, kind: .dueManual(matchedPayment: nil), daysOverdue: 2, usageNote: "0 local MCP calls in the last 30 days", usageIsZero: true, billingHint: "Apple App Store · kennykankush@gmail.com"),
+            .init(id: "qa-3", schedule: sampleSub3, account: claudeAcct, kind: .zombieAuto(payments: [zombiePay2, zombiePay1]), daysOverdue: 0, usageNote: nil, usageIsZero: false, billingHint: "Apple App Store · kennykankush@gmail.com")
+        ]
+        let checkInShowcase = RenewalCheckInSection(
+            items: checkInItems, compact: false,
+            onConfirmDifferent: { _ in }, onEditPayment: { _ in }, onResume: { _ in }
+        )
+        .environmentObject(store)
+        .padding(24)
+        .background(Palette.canvas)
+        await renderView(checkInShowcase, size: NSSize(width: 920, height: 540), scheme: .dark, appearance: .darkAqua, filename: "checkin-dark.png")
+        await renderView(checkInShowcase, size: NSSize(width: 920, height: 540), scheme: .light, appearance: .aqua, filename: "checkin-light.png")
+        await renderView(RenewalConfirmSheet(schedule: sampleSub2).environmentObject(store), size: NSSize(width: 520, height: 390), scheme: .dark, appearance: .darkAqua, filename: "confirm-sheet-dark.png")
         NSApp.appearance = nil
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -313,6 +338,35 @@ struct MenuPanel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let error = store.loadFailure { InlineNotice(text: error) }
+                    let urgentCheckIns = RenewalCheckIn.urgent(in: store.state)
+                    if let first = urgentCheckIns.first {
+                        Button {
+                            AppRuntime.openMain?()
+                            AppRuntime.navigate?(.subscriptions)
+                            NSApp.activate(ignoringOtherApps: true)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "clock.badge.exclamationmark")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundStyle(Palette.warning)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(urgentCheckIns.count == 1 ? "Have you paid for \(first.schedule.name)?" : "\(urgentCheckIns.count) renewals need check-in")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                    Text("Tap to confirm payment or cancel")
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.system(size: 10, weight: .bold)).foregroundStyle(.tertiary)
+                            }
+                            .padding(11)
+                            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Palette.warning.opacity(0.12)))
+                            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.warning.opacity(0.28), lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
                     ZStack(alignment: .topLeading) {
                         MeshBackdrop(colors: Palette.hero)
                         VStack(alignment: .leading, spacing: 6) {

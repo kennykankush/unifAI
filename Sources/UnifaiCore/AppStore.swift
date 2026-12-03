@@ -376,9 +376,37 @@ public final class AppStore: ObservableObject {
         try change { next in
             let plan = try PaymentImport.plan(rows, into: next, now: now)
             next = plan.nextState
+            for payment in next.payments where !payment.autoRecorded && payment.kind == .subscription {
+                Self.reconcileDueManualSchedule(for: payment, in: &next, now: now)
+            }
             summary = plan.summary
         }
         return summary
+    }
+    /// If a confirmed subscription payment unambiguously settles a single active overdue/due manual
+    /// schedule on the same wallet, advance that schedule to its next billing date atomically.
+    private static func reconcileDueManualSchedule(for payment: PaymentRecord, in state: inout PersistentState, now: Date) {
+        guard !payment.autoRecorded, payment.kind == .subscription, let accountID = payment.accountID else { return }
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: now)
+        let matchingIndices = state.subscriptions.indices.filter { idx in
+            let sub = state.subscriptions[idx]
+            guard sub.accountID == accountID, sub.willRenew(at: now), !sub.recordsAutomatically else { return false }
+            let dueDay = cal.startOfDay(for: sub.nextRenewal)
+            guard dueDay <= today else { return false }
+            let windowStart = cal.date(byAdding: .day, value: -7, to: dueDay) ?? dueDay.addingTimeInterval(-7 * 86400)
+            return payment.paidAt >= windowStart && payment.paidAt <= now
+        }
+        guard matchingIndices.count == 1, let idx = matchingIndices.first else { return }
+        var updated = state.subscriptions[idx]
+        updated.nextRenewal = RenewalCheckIn.advancedNextRenewal(for: updated, now: now)
+        updated.snoozedUntil = nil
+        if updated.isStoppedByEndDate(updated.nextRenewal) {
+            updated.status = .paused
+            updated.pausedAt = updated.endsOn ?? now
+            updated.endsOn = nil
+        }
+        state.subscriptions[idx] = updated
     }
     public func savePayment(_ record: PaymentRecord, now: Date = .now) throws {
         try Ledger.validate(record, existing: state.payments, now: now)
@@ -396,6 +424,7 @@ public final class AppStore: ObservableObject {
             if let coverage = next.historyCoverage, record.paidAt < coverage.start {
                 next.historyCoverage = .init(start: record.paidAt, completeForPeriod: false)
             }
+            Self.reconcileDueManualSchedule(for: record, in: &next, now: now)
         }
     }
     public func removePayment(_ id: UUID) throws {
@@ -423,6 +452,7 @@ public final class AppStore: ObservableObject {
             next.subscriptions[index].status = .paused
             next.subscriptions[index].endsOn = nil
             next.subscriptions[index].pausedAt = now
+            next.subscriptions[index].snoozedUntil = nil
         }
     }
 
@@ -455,6 +485,7 @@ public final class AppStore: ObservableObject {
         updated.pausedAt = nil
         updated.resumedAt = now
         updated.nextRenewal = nextRenewal
+        updated.snoozedUntil = nil
         if let price { updated.price = price }
         if let autoRecord { updated.autoRecord = autoRecord }
         try Ledger.validate(updated)
@@ -485,14 +516,27 @@ public final class AppStore: ObservableObject {
                         var guardCount = 0
                         while schedule.nextRenewal <= now, schedule.nextRenewal >= earliest, guardCount < 60 {
                             if schedule.isStoppedByEndDate(schedule.nextRenewal) { break }
+                            let unconfirmedCount = next.payments.filter { $0.scheduleID == schedule.id && $0.autoRecorded }.count
+                            if unconfirmedCount >= RenewalCheckIn.zombieAutoThreshold { break }
                             guardCount += 1
-                            let day = schedule.nextRenewal.formatted(.iso8601.year().month().day())
-                            let payment = PaymentRecord(accountID: schedule.accountID, description: schedule.name, kind: .subscription, money: schedule.price,
-                                                        paidAt: schedule.nextRenewal, reference: "auto-\(schedule.id.uuidString.prefix(8))-\(day)", scheduleID: schedule.id)
-                            if !next.payments.contains(where: { $0.reference == payment.reference && $0.accountID == payment.accountID }) {
-                                next.payments.append(payment); recorded.append(payment)
+                            // If a confirmed subscription payment already landed on this wallet within ±5 days
+                            // of the renewal date, advance the schedule without double-recording an Auto entry.
+                            let alreadySettled = schedule.accountID != nil && next.payments.contains { payment in
+                                !payment.autoRecorded
+                                    && payment.kind == .subscription
+                                    && payment.accountID == schedule.accountID
+                                    && abs(payment.paidAt.timeIntervalSince(schedule.nextRenewal)) <= 5 * 86400
+                            }
+                            if !alreadySettled {
+                                let day = schedule.nextRenewal.formatted(.iso8601.year().month().day())
+                                let payment = PaymentRecord(accountID: schedule.accountID, description: schedule.name, kind: .subscription, money: schedule.price,
+                                                            paidAt: schedule.nextRenewal, reference: "auto-\(schedule.id.uuidString.prefix(8))-\(day)", scheduleID: schedule.id)
+                                if !next.payments.contains(where: { $0.reference == payment.reference && $0.accountID == payment.accountID }) {
+                                    next.payments.append(payment); recorded.append(payment)
+                                }
                             }
                             schedule.nextRenewal = schedule.advanced(from: schedule.nextRenewal)
+                            schedule.snoozedUntil = nil
                         }
                     }
                     if let endsOn = schedule.endsOn, today >= Calendar.current.startOfDay(for: endsOn) {
@@ -524,6 +568,113 @@ public final class AppStore: ObservableObject {
     }
 
     /// Marks an automatically recorded payment as confirmed by the user.
+    /// Records (or confirms) a subscription renewal payment and advances the schedule to its next billing date atomically.
+    public func markRenewalPaid(_ scheduleID: UUID, amount: Money? = nil, paidAt: Date = .now, reference: String = "",
+                                updateFuturePrice: Bool = false, now: Date = .now) throws {
+        guard let schedule = state.subscriptions.first(where: { $0.id == scheduleID }) else { return }
+        let money = amount ?? schedule.price
+        let cleanRef = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedPaidAt = min(paidAt, now)
+        let candidatePayment = PaymentRecord(
+            accountID: schedule.accountID,
+            description: schedule.name,
+            kind: .subscription,
+            money: money,
+            paidAt: resolvedPaidAt,
+            reference: cleanRef
+        )
+        try Ledger.validate(candidatePayment, existing: state.payments, now: now)
+        try validateAccount(schedule.accountID)
+
+        try change { next in
+            guard let sIdx = next.subscriptions.firstIndex(where: { $0.id == scheduleID }) else { return }
+            var updated = next.subscriptions[sIdx]
+            // If an unconfirmed Auto entry already exists for this schedule within ±7 days, confirm & update it instead of duplicating.
+            if let autoIdx = next.payments.firstIndex(where: {
+                $0.scheduleID == scheduleID && $0.autoRecorded
+                    && abs($0.paidAt.timeIntervalSince(updated.nextRenewal)) <= 7 * 86400
+            }) {
+                var confirmed = next.payments[autoIdx]
+                confirmed.money = money
+                confirmed.paidAt = resolvedPaidAt
+                if !cleanRef.isEmpty { confirmed.reference = cleanRef }
+                confirmed.scheduleID = nil
+                confirmed.estimated = nil
+                confirmed.confirmedAt = now
+                next.payments[autoIdx] = confirmed
+            } else {
+                next.payments.append(candidatePayment)
+            }
+            if let coverage = next.historyCoverage, resolvedPaidAt < coverage.start {
+                next.historyCoverage = .init(start: resolvedPaidAt, completeForPeriod: false)
+            }
+            if updateFuturePrice { updated.price = money }
+            updated.nextRenewal = RenewalCheckIn.advancedNextRenewal(for: updated, now: now)
+            updated.snoozedUntil = nil
+            updated.status = .active
+            if updated.isStoppedByEndDate(updated.nextRenewal) {
+                updated.status = .paused
+                updated.pausedAt = updated.endsOn ?? now
+                updated.endsOn = nil
+            }
+            next.subscriptions[sIdx] = updated
+        }
+    }
+
+    /// Advances a due/overdue renewal to the next billing date without logging another payment
+    /// (used when a payment is already recorded, or when skipping a single billing cycle).
+    public func advanceRenewalWithoutPayment(_ scheduleID: UUID, now: Date = .now) throws {
+        try change { next in
+            guard let idx = next.subscriptions.firstIndex(where: { $0.id == scheduleID }) else { return }
+            var updated = next.subscriptions[idx]
+            updated.nextRenewal = RenewalCheckIn.advancedNextRenewal(for: updated, now: now)
+            updated.snoozedUntil = nil
+            if updated.isStoppedByEndDate(updated.nextRenewal) {
+                updated.status = .paused
+                updated.pausedAt = updated.endsOn ?? now
+                updated.endsOn = nil
+            }
+            next.subscriptions[idx] = updated
+        }
+    }
+
+    /// Snoozes a due/overdue check-in prompt for a few days (e.g., card retry or billing grace period).
+    public func snoozeRenewalCheckIn(_ scheduleID: UUID, days: Int = 3, now: Date = .now) throws {
+        let until = Calendar.current.date(byAdding: .day, value: max(1, days), to: now) ?? now.addingTimeInterval(Double(max(1, days)) * 86400)
+        try change { next in
+            guard let idx = next.subscriptions.firstIndex(where: { $0.id == scheduleID }) else { return }
+            next.subscriptions[idx].snoozedUntil = until
+        }
+    }
+
+    /// Cancels/pauses a subscription from a Renewal Check-In prompt. Keeps all confirmed history;
+    /// optionally drops unconfirmed Auto charges when the user confirms they had already cancelled.
+    public func cancelSubscriptionFromCheckIn(_ scheduleID: UUID, removeUnconfirmedAuto: Bool = false, now: Date = .now) throws {
+        try change { next in
+            guard let idx = next.subscriptions.firstIndex(where: { $0.id == scheduleID }) else { return }
+            next.subscriptions[idx].status = .paused
+            next.subscriptions[idx].endsOn = nil
+            next.subscriptions[idx].pausedAt = now
+            next.subscriptions[idx].snoozedUntil = nil
+            if removeUnconfirmedAuto {
+                next.payments.removeAll { $0.scheduleID == scheduleID && $0.autoRecorded }
+            }
+        }
+    }
+
+    /// Confirms all unconfirmed Auto payments belonging to a subscription schedule in one click.
+    public func confirmAllAutoRenewals(for scheduleID: UUID, now: Date = .now) throws {
+        try change { next in
+            for idx in next.payments.indices where next.payments[idx].scheduleID == scheduleID && next.payments[idx].autoRecorded {
+                next.payments[idx].scheduleID = nil
+                next.payments[idx].estimated = nil
+                next.payments[idx].confirmedAt = now
+            }
+            if let sIdx = next.subscriptions.firstIndex(where: { $0.id == scheduleID }) {
+                next.subscriptions[sIdx].snoozedUntil = nil
+            }
+        }
+    }
     public func confirmPayment(_ id: UUID) throws {
         try confirmPayments([id])
     }

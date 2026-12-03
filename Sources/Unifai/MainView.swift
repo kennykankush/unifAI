@@ -31,7 +31,7 @@ enum Destination: String, CaseIterable, Identifiable {
 enum Editor: Identifiable {
     case monthlyReview(Date)
     case mcpActivity
-    case account(Integration, ConnectedAccount?), payment(PaymentRecord?), paymentForAccount(UUID), subscription(SubscriptionSchedule?, Bool), subscriptionForAccount(UUID), repository, coverage, settings, wallet(UUID), breakdown(Bool, String), backups, receiptImport
+    case account(Integration, ConnectedAccount?), payment(PaymentRecord?), paymentForAccount(UUID), subscription(SubscriptionSchedule?, Bool), subscriptionForAccount(UUID), confirmRenewal(SubscriptionSchedule), repository, coverage, settings, wallet(UUID), breakdown(Bool, String), backups, receiptImport
     var id: String {
         switch self {
         case .monthlyReview(let date): return "review-\(MonthlyReview.monthKey(date))"
@@ -45,6 +45,7 @@ enum Editor: Identifiable {
         case .paymentForAccount(let accountID): return "payment-for-\(accountID.uuidString)"
         case .subscription(let record, let resuming): return "subscription-\(record?.id.uuidString ?? "new")-\(resuming ? "resume" : "edit")"
         case .subscriptionForAccount(let accountID): return "subscription-for-\(accountID.uuidString)"
+        case .confirmRenewal(let schedule): return "confirm-renewal-\(schedule.id.uuidString)"
         case .repository: return "repository"
         case .coverage: return "coverage"
         case .settings: return "settings"
@@ -182,6 +183,7 @@ struct MainView: View {
             case .paymentForAccount(let accountID): PaymentEditor(record: nil, initialAccountID: accountID)
             case .subscription(let schedule, let resuming): SubscriptionEditor(schedule: schedule, resuming: resuming)
             case .subscriptionForAccount(let accountID): SubscriptionEditor(schedule: nil, resuming: false, initialAccountID: accountID)
+            case .confirmRenewal(let schedule): RenewalConfirmSheet(schedule: schedule)
             case .repository: RepositoryEditor()
             case .coverage: CoverageEditor()
             case .settings: SettingsEditor()
@@ -282,7 +284,9 @@ struct MainView: View {
     private func navSignal(_ item: Destination) -> Color? {
         switch item {
         case .accounts: return store.state.accounts.contains(where: needsAttention) ? Palette.warning : nil
-        case .subscriptions: return store.state.subscriptions.contains { $0.willRenew() && daysUntil($0.nextRenewal) <= 7 } ? Palette.lime : nil
+        case .subscriptions:
+            if !RenewalCheckIn.urgent(in: store.state).isEmpty { return Palette.warning }
+            return store.state.subscriptions.contains { $0.willRenew() && daysUntil($0.nextRenewal) <= 7 } ? Palette.lime : nil
         case .timeline: return (store.state.events ?? []).contains { $0.important && $0.kind != .release && $0.date > .now.addingTimeInterval(-86400) } ? Palette.lime : nil
         default: return nil
         }
@@ -544,6 +548,17 @@ struct MainView: View {
                     renewalTile
                 }
                 .frame(width: 300)
+            }
+            let urgentCheckIns = RenewalCheckIn.urgent(in: store.state)
+            if !urgentCheckIns.isEmpty {
+                RenewalCheckInSection(
+                    items: urgentCheckIns,
+                    compact: true,
+                    onConfirmDifferent: { editor = .confirmRenewal($0) },
+                    onEditPayment: { editor = .payment($0) },
+                    onResume: { editor = .subscription($0, true) },
+                    onSeeAll: { destination = .subscriptions }
+                )
             }
             if !store.state.accounts.isEmpty {
                 VStack(alignment: .leading, spacing: 14) {
@@ -1315,6 +1330,17 @@ struct MainView: View {
                 Text(monthly.original.map(\.plainText).joined(separator: " + ") + " per month. " + (monthly.missingRates ? "Missing exchange rates; amounts remain separate." : "Converted totals use current reference rates; annual plans are divided by 12."))
                     .font(.caption).foregroundStyle(.secondary).padding(.bottom, 18)
             }
+            let checkIns = RenewalCheckIn.pending(in: store.state)
+            if !checkIns.isEmpty {
+                RenewalCheckInSection(
+                    items: checkIns,
+                    compact: false,
+                    onConfirmDifferent: { editor = .confirmRenewal($0) },
+                    onEditPayment: { editor = .payment($0) },
+                    onResume: { editor = .subscription($0, true) }
+                )
+                .padding(.bottom, 24)
+            }
             let detected = RenewalDetector.suggestions(store.state)
             if !detected.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
@@ -1374,7 +1400,10 @@ struct MainView: View {
 
     @ViewBuilder private func activePlanMenuItems(_ schedule: SubscriptionSchedule) -> some View {
         Button("Edit Schedule") { editor = .subscription(schedule, false) }
-        Button("Record Settled Payment") { editor = .payment(.init(accountID: schedule.accountID, description: schedule.name, kind: .subscription, money: schedule.price, paidAt: .now)) }
+        Button("Confirm & Record Payment…") { editor = .confirmRenewal(schedule) }
+        if schedule.willRenew() && daysUntil(schedule.nextRenewal) <= 0 {
+            Button("Skip This Cycle (Advance Date)") { perform { try store.advanceRenewalWithoutPayment(schedule.id) } }
+        }
         Divider()
         if schedule.isCancelling() {
             Button("Keep Active (Undo Cancel)") { perform { try store.scheduleCancellation(schedule.id, on: nil) } }
@@ -1440,15 +1469,34 @@ struct MainView: View {
                     }
                 }
                 .padding(.top, 14)
-                if willRenew && days < 0 {
-                    Text("Date passed. Confirm the payment and update the schedule.").font(.system(size: 11, weight: .semibold))
-                        .padding(.top, 10)
+                if willRenew && days <= 0 {
+                    let matchedPayment = RenewalCheckIn.matchingConfirmedPayment(for: schedule, in: store.state.payments)
+                    HStack(spacing: 6) {
+                        if matchedPayment != nil {
+                            let nextStr = RenewalCheckIn.advancedNextRenewal(for: schedule).formatted(.dateTime.month(.abbreviated).day())
+                            Button { perform { try store.advanceRenewalWithoutPayment(schedule.id) } } label: {
+                                Label("Already paid · Advance to \(nextStr)", systemImage: "checkmark")
+                            }
+                            .buttonStyle(PillButtonStyle(kind: .glass, compact: true))
+                        } else {
+                            Button { perform { try store.markRenewalPaid(schedule.id) } } label: {
+                                Label("Paid \(schedule.price.plainText)", systemImage: "checkmark")
+                            }
+                            .buttonStyle(PillButtonStyle(kind: .glass, compact: true))
+                            Button("Other") { editor = .confirmRenewal(schedule) }
+                                .buttonStyle(PillButtonStyle(kind: .glass, compact: true))
+                        }
+                        Spacer(minLength: 0)
+                        Button("Cancel") { perform { try store.cancelSubscriptionFromCheckIn(schedule.id) } }
+                            .buttonStyle(PillButtonStyle(kind: .glass, compact: true))
+                    }
+                    .padding(.top, 12)
                 }
             }
             .padding(20)
         }
         .foregroundStyle(.white)
-        .frame(height: (willRenew && days < 0) ? 236 : 214)
+        .frame(height: (willRenew && days <= 0) ? 256 : 214)
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Color.white.opacity(0.14)))
         .shadow(color: Palette.brand(linked?.integrationID)[1].opacity(0.28), radius: 16, y: 8)

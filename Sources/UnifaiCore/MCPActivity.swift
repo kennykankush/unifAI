@@ -200,7 +200,8 @@ public extension PersistentState {
         }
     }
     func recordMCPSubscription(server: String, name: String, plan: MCPPurchase.Plan, startedAt: Date,
-                               amount: Money, existingPaymentID: UUID? = nil, nextRenewal: Date? = nil, now: Date = .now) throws {
+                               amount: Money, existingPaymentID: UUID? = nil, nextRenewal: Date? = nil,
+                               autoRecord: Bool = false, now: Date = .now) throws {
         guard let server = MCPHistory.serverKey(server), !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               name.count <= 100, startedAt <= now, amount.amount > 0, !amount.amount.isNaN, Money.validCurrency(amount.currency) else {
             throw ValidationError.message("Enter a service identifier, name, purchase date, positive amount and currency.")
@@ -241,7 +242,7 @@ public extension PersistentState {
                     throw ValidationError.message("This wallet already has a renewal schedule. Link without adding another renewal.")
                 }
                 let schedule = SubscriptionSchedule(accountID: accountID, name: name + " MCP", price: amount,
-                    cadence: plan == .monthly ? .monthly : .yearly, nextRenewal: nextRenewal, autoRecord: false, createdAt: now)
+                    cadence: plan == .monthly ? .monthly : .yearly, nextRenewal: nextRenewal, autoRecord: autoRecord, createdAt: now)
                 try Ledger.validate(schedule)
                 next.subscriptions.append(schedule); purchase.scheduleID = schedule.id
             }

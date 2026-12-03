@@ -113,7 +113,8 @@ struct MCPSubscriptionEditor: View {
     @State private var currency = ""
     @State private var existing = false
     @State private var paymentID: UUID?
-    @State private var trackRenewal = false
+    @State private var trackRenewal = true
+    @State private var autoRecordRenewal = false
     @State private var nextRenewal = Calendar.current.date(byAdding: .month, value: 1, to: .now)!
     @State private var error: String?
     init(server: String?) {
@@ -154,8 +155,14 @@ struct MCPSubscriptionEditor: View {
             if plan == .monthly || plan == .annual {
                 Section {
                     Toggle("Track the next renewal", isOn: $trackRenewal)
-                    if trackRenewal { DatePicker("Next renewal", selection: $nextRenewal, displayedComponents: .date) }
-                } footer: { Text("An expected renewal only; automatic payment recording is off.") }
+                    if trackRenewal {
+                        DatePicker("Next renewal", selection: $nextRenewal, displayedComponents: .date)
+                        Picker("On renewal day", selection: $autoRecordRenewal) {
+                            Text("Ask me first (check-in prompt)").tag(false)
+                            Text("Auto-record as Auto & verify").tag(true)
+                        }
+                    }
+                } footer: { Text(autoRecordRenewal ? "Logs as Auto when due and pauses after 2 unconfirmed cycles." : "Prompts you on renewal day: “Have you paid? If not, cancel.”") }
             }
         }
         .onAppear {
@@ -171,7 +178,8 @@ struct MCPSubscriptionEditor: View {
             guard !existing || paymentID != nil else { throw ValidationError.message("Choose the payment you already recorded.") }
             try store.recordMCPSubscription(server: server, name: name, plan: plan, startedAt: startedAt,
                 amount: Money(value, currency.uppercased()), existingPaymentID: existing ? paymentID : nil,
-                nextRenewal: trackRenewal && (plan == .monthly || plan == .annual) ? nextRenewal : nil)
+                nextRenewal: trackRenewal && (plan == .monthly || plan == .annual) ? nextRenewal : nil,
+                autoRecord: autoRecordRenewal)
             dismiss()
         } catch { self.error = error.localizedDescription }
     }

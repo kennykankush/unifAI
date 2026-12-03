@@ -433,13 +433,15 @@ public struct SubscriptionSchedule: Codable, Identifiable, Hashable {
     public var pausedAt: Date?
     /// When a paused schedule was last resumed; prevents auto-recording skipped periods.
     public var resumedAt: Date?
+    /// Optional date until which a due/overdue check-in prompt is snoozed (grace period / card retry).
+    public var snoozedUntil: Date?
     public var recordsAutomatically: Bool { autoRecord != false }
     public init(id: UUID = UUID(), accountID: UUID? = nil, name: String, price: Money, cadence: BillingCadence, nextRenewal: Date,
                 autoRecord: Bool = true, createdAt: Date = .now, status: SubscriptionStatus? = nil, endsOn: Date? = nil,
-                pausedAt: Date? = nil, resumedAt: Date? = nil) {
+                pausedAt: Date? = nil, resumedAt: Date? = nil, snoozedUntil: Date? = nil) {
         self.id = id; self.accountID = accountID; self.name = name; self.price = price
         self.cadence = cadence; self.nextRenewal = nextRenewal; self.autoRecord = autoRecord; self.createdAt = createdAt
-        self.status = status; self.endsOn = endsOn; self.pausedAt = pausedAt; self.resumedAt = resumedAt
+        self.status = status; self.endsOn = endsOn; self.pausedAt = pausedAt; self.resumedAt = resumedAt; self.snoozedUntil = snoozedUntil
     }
     public func effectiveStatus(at now: Date = .now) -> SubscriptionStatus {
         if status == .paused { return .paused }
