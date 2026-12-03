@@ -57,6 +57,12 @@ enum FixtureWorkspace {
         if !store.state.accounts.contains(where: { $0.integrationID == "vercel" }) {
             try store.addAccount(integrationID: "vercel", label: "Demo team", billingScope: "Synthetic Vercel team", mode: .live, credential: "fixture-valid")
         }
+        if !store.state.accounts.contains(where: { $0.integrationID == "xai" }) {
+            try store.addAccount(integrationID: "xai", label: "Console", billingScope: "Synthetic xAI team", mode: .live, credential: "fixture-valid", loginIdentity: "dev@example.invalid", loginMethod: "Email")
+        }
+        if !store.state.accounts.contains(where: { $0.integrationID == "x-api" }) {
+            try store.addAccount(integrationID: "x-api", label: "Developer App", billingScope: "Synthetic X developer", mode: .live, credential: "fixture-valid", loginIdentity: "@example_dev", loginMethod: "X")
+        }
         for integration in ["github-billing", "cloudflare", "digitalocean", "supabase"] where !store.state.accounts.contains(where: { $0.integrationID == integration }) {
             try store.addAccount(integrationID: integration, label: "Demo", billingScope: "Synthetic \(integration)", mode: .live, credential: "fixture-valid")
         }
@@ -261,6 +267,33 @@ enum FixtureWorkspace {
             }
             let body = "{\"object\":\"page\",\"data\":[\(buckets.joined(separator: ","))],\"has_more\":false}"
             return try BalanceClient.decode(integrationID: integration, data: Data(body.utf8), source: URL(string: "https://api.openai.com")!, now: now)
+        }
+        if integration == "xai" {
+            let body = #"{"total":{"val":"-1000"},"changes":[{"changeOrigin":"PURCHASE","topupStatus":"SUCCEEDED","amount":{"val":"-1000"}}]}"#
+            return try XAIBillingClient.decode(Data(body.utf8), teamID: "team_fixture", now: now)
+        }
+        if integration == "x-api" {
+            let body = #"{"data":{"total_balance":10.00,"prepaid_balance":10.00,"free_balance":0.00}}"#
+            return try BalanceClient.decode(integrationID: "x-api", data: Data(body.utf8), source: URL(string: "https://api.x.com/2/usage/credits")!, now: now)
+        }
+        if integration == "fal" {
+            let body = #"{"username":"fixture-team","credits":{"current_balance":24.5,"currency":"USD"}}"#
+            return try BalanceClient.decode(integrationID: "fal", data: Data(body.utf8), source: URL(string: "https://api.fal.ai/v1/account/billing?expand=credits")!, now: now)
+        }
+        if integration == "stability" {
+            let body = #"{"credits":450.0}"#
+            return try BalanceClient.decode(integrationID: "stability", data: Data(body.utf8), source: URL(string: "https://api.stability.ai/v1/user/balance")!, now: now)
+        }
+        if integration == "fireworks" {
+            let day = RateTable.dayFormatter.string(from: now)
+            let body = """
+            {"lineItems":[{"category":"Serverless","groupingValue":"accounts/fireworks/models/deepseek-v3","totalCost":{"currencyCode":"USD","units":4,"nanos":250000000},"usageBuckets":[{"startTime":"\(day)T00:00:00Z","cost":{"currencyCode":"USD","units":4,"nanos":250000000}}]}]}
+            """
+            return try FireworksBillingClient.decode(Data(body.utf8), accountID: "fixture", now: now)
+        }
+        if integration == "cursor" {
+            let body = #"{"teamMemberSpend":[{"spendCents":1850,"overallSpendCents":5850,"fastPremiumRequests":210}],"subscriptionCycleStart":1793491200000}"#
+            return try CursorSpendClient.decode(Data(body.utf8), now: now)
         }
         let body = integration == "openrouter"
             ? #"{"data":{"total_credits":100,"total_usage":30}}"#

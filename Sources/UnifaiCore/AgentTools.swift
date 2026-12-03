@@ -199,13 +199,14 @@ public enum AgentTools {
         let start = Calendar.current.startOfDay(for: now)
         let end = Calendar.current.date(byAdding: .day, value: days, to: start)!
         var charges: [ExpectedCharge] = [], overdue: [ExpectedCharge] = []
-        for plan in state.subscriptions where accountID == nil || plan.accountID == accountID {
+        for plan in state.subscriptions where (accountID == nil || plan.accountID == accountID) && plan.willRenew(at: now) {
             if plan.nextRenewal < start {
                 overdue.append(.init(scheduleID: plan.id, accountID: plan.accountID, name: plan.name, date: plan.nextRenewal, price: plan.price))
                 continue // An overdue schedule needs review before projecting further charges.
             }
             var date = plan.nextRenewal
             for _ in 0..<13 where date < end {
+                if plan.isStoppedByEndDate(date) { break }
                 charges.append(.init(scheduleID: plan.id, accountID: plan.accountID, name: plan.name, date: date, price: plan.price))
                 let next = plan.advanced(from: date)
                 guard next > date else { break }
@@ -221,7 +222,7 @@ public enum AgentTools {
         }
         return Outlook(generatedAt: now, through: end, charges: charges.sorted { $0.date < $1.date }, overdue: overdue.sorted { $0.date < $1.date },
                        totalsByCurrency: totals.keys.sorted().map { Money(totals[$0]!, $0) }, convertedTotal: Money(combined, currency), conversionComplete: complete,
-                       note: "Expected renewals before through, based on saved schedules. Overdue schedules are excluded from projections. Converted totals use current reference rates, not future card rates. Cloud usage, future top-ups and actual payments are excluded.")
+                       note: "Expected renewals before through, based on active saved schedules. Paused, cancelled and overdue schedules are excluded from projections. Converted totals use current reference rates, not future card rates. Cloud usage, future top-ups and actual payments are excluded.")
     }
 
     private static func string(_ args: [String: Any], _ key: String) throws -> String? {

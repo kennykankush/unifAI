@@ -29,7 +29,7 @@ public struct SubscriptionCostSummary {
     }
     public init(schedules: [SubscriptionSchedule], currency: String?, rates: RateTable?, now: Date = .now) {
         var totals: [String: Decimal] = [:]
-        for schedule in schedules { totals[schedule.price.currency, default: 0] += schedule.cadence == .yearly ? schedule.price.amount / 12 : schedule.price.amount }
+        for schedule in schedules where schedule.willRenew(at: now) { totals[schedule.price.currency, default: 0] += schedule.cadence == .yearly ? schedule.price.amount / 12 : schedule.price.amount }
         original = totals.keys.sorted().map { Money(totals[$0]!.rounded2, $0) }
         combined = nil; approximate = false; missingRates = false
         if let currency {
@@ -55,6 +55,7 @@ public struct MonthlyReview {
     public var breakdown: SpendingBreakdown
     public var previous: SpendingBreakdown?
     public var originalTotals: [Money]
+    public var byLogin: [SpendingBreakdown.Subtotal]
     public var budgetRecord: MonthlyBudgetRecord?
     public var title: String { "Review " + month.start.formatted(.dateTime.month(.wide)) }
     public var unconfirmedCount: Int { breakdown.entries.filter { $0.status != .confirmed }.count }
@@ -91,6 +92,20 @@ public struct MonthlyReview {
         breakdown = state.spendingBreakdown(in: currency, rates: rates, since: month.start, through: Date(timeIntervalSinceReferenceDate: month.end.timeIntervalSinceReferenceDate.nextDown), includeAccruing: false, now: now)
         let totals = Dictionary(grouping: breakdown.entries, by: { $0.original.currency })
         originalTotals = totals.keys.sorted().map { Money(totals[$0]!.reduce(0) { $0 + $1.original.amount }, $0) }
+        let accountMap = Dictionary(uniqueKeysWithValues: state.accounts.map { ($0.id, $0) })
+        let hasAnyLogin = state.accounts.contains { $0.loginDisplay != nil }
+        if hasAnyLogin && !breakdown.entries.isEmpty {
+            let loginGroups = Dictionary(grouping: breakdown.entries) { entry -> String in
+                guard let id = entry.accountID, let login = accountMap[id]?.loginDisplay else { return "No login set" }
+                return login
+            }
+            byLogin = loginGroups.map { name, rows in
+                let sum = rows.compactMap(\.converted).reduce(Decimal(0)) { $0 + $1.amount }
+                return SpendingBreakdown.Subtotal(id: name, name: name, amount: Money(sum, currency))
+            }.sorted { $0.amount.amount == $1.amount.amount ? $0.name < $1.name : $0.amount.amount > $1.amount.amount }
+        } else {
+            byLogin = []
+        }
         previous = nil
         if let prior = calendar.date(byAdding: .month, value: -1, to: month.start), let interval = calendar.dateInterval(of: .month, for: prior) {
             previous = state.spendingBreakdown(in: currency, rates: rates, since: interval.start, through: Date(timeIntervalSinceReferenceDate: interval.end.timeIntervalSinceReferenceDate.nextDown), includeAccruing: false, now: now)

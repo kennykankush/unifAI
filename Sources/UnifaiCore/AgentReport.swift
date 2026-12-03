@@ -25,6 +25,7 @@ public enum AgentReport {
         public var providerID: String
         public var label: String
         public var billingOwner: String?
+        public var loginAccount: String?
         public var mode: String
         public var creditRemaining: [Amount]
         public var details: [String: Amount]
@@ -108,7 +109,7 @@ public enum AgentReport {
     static func matches(_ account: ConnectedAccount, _ filter: String?) -> Bool {
         guard let filter = filter?.trimmingCharacters(in: .whitespaces), !filter.isEmpty else { return true }
         let name = Catalogue.integration(account.integrationID)?.name ?? ""
-        return [account.integrationID, name, account.label, account.billingScope].contains { $0.localizedCaseInsensitiveContains(filter) }
+        return [account.integrationID, name, account.label, account.billingScope, account.loginIdentity ?? "", account.loginMethod ?? ""].contains { $0.localizedCaseInsensitiveContains(filter) }
     }
 
     public static func balances(_ state: PersistentState, provider: String? = nil, now: Date = .now) -> [Balance] {
@@ -124,6 +125,7 @@ public enum AgentReport {
                 providerID: account.integrationID,
                 label: account.label,
                 billingOwner: account.billingScope.isEmpty ? nil : account.billingScope,
+                loginAccount: account.loginDisplay,
                 mode: account.mode.rawValue,
                 creditRemaining: snapshot?.balances.map(Amount.init) ?? [],
                 details: Dictionary(snapshot?.details.map { ($0.label, Amount($0.value)) } ?? [], uniquingKeysWith: { first, _ in first }),
@@ -315,7 +317,7 @@ public enum AgentReport {
 
     public static func renewals(_ state: PersistentState, withinDays: Int? = nil, now: Date = .now) -> [Renewal] {
         let today = Calendar.current.startOfDay(for: now)
-        return state.subscriptions.sorted { $0.nextRenewal < $1.nextRenewal }.compactMap { schedule in
+        return state.subscriptions.filter { $0.willRenew(at: now) }.sorted { $0.nextRenewal < $1.nextRenewal }.compactMap { schedule in
             let days = Calendar.current.dateComponents([.day], from: today, to: Calendar.current.startOfDay(for: schedule.nextRenewal)).day ?? 0
             if let withinDays, days > withinDays { return nil }
             return Renewal(name: schedule.name, expected: Amount(schedule.price), cadence: schedule.cadence.rawValue,

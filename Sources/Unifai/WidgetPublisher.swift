@@ -54,7 +54,7 @@ import UnifaiCore
 
     private static func nextRenewal(_ state: PersistentState, now: Date) -> WidgetSnapshot.Renewal? {
         let today = Calendar.current.startOfDay(for: now)
-        guard let plan = state.subscriptions.filter({ $0.nextRenewal >= today }).min(by: { $0.nextRenewal < $1.nextRenewal }) else { return nil }
+        guard let plan = state.subscriptions.filter({ $0.willRenew(at: now) && $0.nextRenewal >= today }).min(by: { $0.nextRenewal < $1.nextRenewal }) else { return nil }
         let integration = state.accounts.first { $0.id == plan.accountID }?.integrationID
         return .init(name: plan.name, price: plan.price, date: plan.nextRenewal, logo: integration.flatMap(Logos.name(for:)))
     }
@@ -70,6 +70,10 @@ import UnifaiCore
         case "claude-api": return "Claude API"
         case "openai-api": return "OpenAI API"
         case "azure-subscription": return "Azure"
+        case "xai": return "xAI API"
+        case "grok-subscription": return "Grok"
+        case "x-api": return "X API"
+        case "gemini-consumer": return "Google AI"
         default:
             let name = Catalogue.integration(integrationID)?.name ?? integrationID
             return name.components(separatedBy: " / ").first?.replacingOccurrences(of: " account", with: "") ?? name

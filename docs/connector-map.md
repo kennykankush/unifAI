@@ -12,6 +12,12 @@ Updated 2026-11-01. The proposed 105 manual catalogue additions were removed. Th
 | Cloudflare | `GET /client/v4/accounts/{account}/billable-usage` | Current billing-cycle metered quantities, charges by currency/service/zone | Account ID and Billing Read token; Pay-as-you-go accounts. Daily updates. Excludes fixed subscriptions and enterprise contracts. |
 | DigitalOcean | `GET /v2/customers/my/balance` | Month-to-date usage, signed account balance and month-to-date balance | API token with billing read access. Provider generation time controls freshness. Debt is not presented as available cash. |
 | Supabase | `GET /v1/projects`, `GET /v1/projects/{ref}/billing/addons` | Selected organization's visible projects, status, region and selected compute/add-ons | Organization slug and Management API token. Up to 100 projects; missing add-on permissions are reported. No billing total, CPU consumption, plan or upgrade-history claim. |
+| xAI / Grok API | `GET /v1/billing/teams/{team_id}/prepaid/balance` (`management-api.x.ai`) | Live prepaid credit balance in USD, reported purchased/promotional credits and returned ledger spend; detects later top-ups | Team ID and Management API key (`console.x.ai > Settings > Management Keys`, not an inference key). Ledger cents are sign-inverted (negative = credit). Grok consumer subscriptions are separate (`grok-subscription`). |
+| X Developer Console | `GET /2/usage/credits` (`api.x.com`) | Live total, purchased (`prepaid_balance`) and promotional (`free_balance`) X API credits in USD; detects later top-ups | App-only Bearer Token from `console.x.com`. `total_balance` is clamped at zero; `prepaid_balance` can go negative when overdrawn. Pay-per-use developer credits only; X Premium and Grok consumer subscriptions are separate. |
+| fal | `GET /v1/account/billing?expand=credits` (`api.fal.ai`) | Live prepaid credit balance and currency; detects later top-ups | API key with billing read permission (`BILLING`, `READONLY` or `FULL` preset), sent via `Authorization: Key <key>`. No payment history included. |
+| Stability AI | `GET /v1/user/balance` (`api.stability.ai`) | Live remaining `CREDITS` balance with approximate USD reference (`100 credits = $1`) | Bearer API key. Credits remain separate from cash paid. |
+| Fireworks AI | `GET /v1/accounts/{account_id}/billing/summary` (`api.fireworks.ai`) | Month-to-date UTC cost, service/model breakdown and daily cost bars | Account ID and Bearer API key. Decodes `{currencyCode, units, nanos}` line items and daily usage buckets. Invoices stay separate until imported. |
+| Cursor (Team Admin) | `POST /teams/spend` (`api.cursor.com`) | Current billing-cycle aggregated team on-demand spend, overall cycle spend and fast premium request count | Team/Enterprise Admin API key (HTTP Basic Auth `key:`). Member names and emails are discarded. Individual Cursor Pro plans have no billing API and use Manual Records. |
 
 These are network-enabled connectors in the development build. Enter credentials through Add Account, then Refresh. Tokens stay in per-account Keychain entries. Testing used synthetic responses; no personal/work provider credentials were read or used during development.
 
@@ -44,6 +50,12 @@ No new manual entries were added in this correction. Pre-existing manual service
 - [Cloudflare billable usage API announcement](https://blog.cloudflare.com/billable-usage-api), [billing-cycle semantics](https://developers.cloudflare.com/billing/manage/billable-usage/), and [official TypeScript API types](https://github.com/cloudflare/cloudflare-typescript/blob/main/src/resources/billing/usage.ts)
 - [DigitalOcean balance API](https://docs.digitalocean.com/reference/pydo/reference/balance/get/) and [official balance schema](https://github.com/digitalocean/openapi/blob/main/specification/resources/billing/models/balance.yml)
 - [Supabase public OpenAPI document](https://api.supabase.com/api/v1-json) and [Management API documentation](https://supabase.com/docs/reference/api/introduction)
+- [xAI Management API documentation](https://docs.x.ai/docs/management-api) (`GET /v1/billing/teams/{team_id}/prepaid/balance`)
+- [X API v2 Usage Credits documentation](https://docs.x.com/x-api/usage/credits) (`GET /2/usage/credits`)
+- [fal Platform Account Billing API](https://docs.fal.ai/platform-apis/v1/account/billing) (`GET /v1/account/billing?expand=credits`)
+- [Stability AI User Balance API](https://platform.stability.ai/docs/api-reference#tag/User/paths/~1v1~1user~1balance/get) (`GET /v1/user/balance`)
+- [Fireworks AI Billing Summary API](https://docs.fireworks.ai/api-reference/get-billing-summary) (`GET /v1/accounts/{account_id}/billing/summary`)
+- [Cursor Team Admin API](https://cursor.com/docs/account/teams/admin-api) (`POST /teams/spend`)
 
 ## Remaining gaps
 

@@ -172,10 +172,30 @@ public enum TopUpWatch {
                 let credits = after.amount - before.amount
                 found = (Money(credits, after.currency), Money(credits.rounded2, after.currency), "\(name) credits \(Money(credits, after.currency).amountText) (detected)")
             }
-        case "deepseek":
+        case "xai":
+            if let before = detail(old, "Reported credits purchased"), let after = detail(new, "Reported credits purchased"),
+               before.currency == after.currency, after.amount - before.amount >= 1 {
+                let credits = after.amount - before.amount
+                found = (Money(credits, after.currency), Money(credits.rounded2, after.currency), "\(name) credits \(Money(credits, after.currency).amountText) (detected)")
+            }
+        case "deepseek", "x-api":
             // The purchased balance only rises when you top up; usage in between makes this a lower bound.
             evidenceLabel = "Purchased balance"
             if let before = detail(old, "Purchased balance"), let after = detail(new, "Purchased balance"),
+               before.currency == after.currency, after.amount - before.amount >= 1 {
+                let credits = after.amount - before.amount
+                found = (Money(credits, after.currency), Money(credits.rounded2, after.currency), "\(name) top-up of at least \(Money(credits, after.currency).amountText) (detected)")
+            }
+        case "kimi":
+            evidenceLabel = "Cash balance"
+            if let before = detail(old, "Cash balance"), let after = detail(new, "Cash balance"),
+               before.currency == after.currency, after.amount - before.amount >= 1 {
+                let credits = after.amount - before.amount
+                found = (Money(credits, after.currency), Money(credits.rounded2, after.currency), "\(name) top-up of at least \(Money(credits, after.currency).amountText) (detected)")
+            }
+        case "fal":
+            evidenceLabel = "Current balance"
+            if let before = detail(old, "Current balance"), let after = detail(new, "Current balance"),
                before.currency == after.currency, after.amount - before.amount >= 1 {
                 let credits = after.amount - before.amount
                 found = (Money(credits, after.currency), Money(credits.rounded2, after.currency), "\(name) top-up of at least \(Money(credits, after.currency).amountText) (detected)")
@@ -198,7 +218,7 @@ public enum TopUpWatch {
         record.estimated = true
         if let before = detail(old, evidenceLabel), let after = detail(new, evidenceLabel) {
             record.detection = TopUpEvidence(before: before, after: after, observedFrom: old.observedAt,
-                                             observedThrough: new.observedAt, lowerBound: account.integrationID == "deepseek")
+                                             observedThrough: new.observedAt, lowerBound: ["deepseek", "x-api", "kimi", "fal"].contains(account.integrationID))
         }
         return [record]
     }

@@ -64,7 +64,7 @@ struct WalletDetail: View {
                     LogoCircle(integrationID: account.integrationID, size: 42, onColor: true)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(name).font(.system(size: 17, weight: .bold))
-                        Text([account.label, account.billingScope].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 12, weight: .medium)).opacity(0.8)
+                        Text([account.label, account.billingScope, account.loginDisplay ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")).font(.system(size: 12, weight: .medium)).opacity(0.8)
                     }
                     Spacer()
                     if account.mode == .live {
@@ -85,10 +85,13 @@ struct WalletDetail: View {
                     Text(usage.costLabel).font(.system(size: 12, weight: .semibold)).opacity(0.8)
                     if let cost = usage.costs.first, usage.costs.count == 1 { MoneyText(money: cost, size: 44, weight: .heavy) }
                     else { Text(account.integrationID == "supabase" ? "\(account.snapshot?.resources?.count ?? 0) project\(account.snapshot?.resources?.count == 1 ? "" : "s")" : usage.costs.isEmpty ? "No usage rows" : "Multiple currencies").font(.system(size: 30, weight: .heavy)) }
+                } else if Catalogue.integration(account.integrationID)?.billing == .prepaid, let balance = account.snapshot?.balances.first {
+                    Text("Available").font(.system(size: 12, weight: .semibold)).opacity(0.8)
+                    MoneyText(money: balance, size: 44, weight: .heavy)
                 } else if let spent {
                     Text(account.snapshot?.consumptionPeriod.map { "Usage \($0.lowercased())" } ?? "Usage").font(.system(size: 12, weight: .semibold)).opacity(0.8)
                     MoneyText(money: spent, size: 44, weight: .heavy)
-                    if let pace = Self.pace(spent) {
+                    if account.snapshot?.consumptionPeriod == "This month", let pace = Self.pace(spent) {
                         Text("On pace for about \(pace.plainText) by the end of the month").font(.system(size: 12, weight: .medium)).opacity(0.85).padding(.top, 4)
                     }
                 } else if let balance = account.snapshot?.balances.first {

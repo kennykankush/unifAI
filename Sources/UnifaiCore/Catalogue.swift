@@ -33,10 +33,10 @@ public struct Integration: Identifiable {
     /// Codex and Claude Code sign in through their own apps, so Unifai stores no credential for them.
     public var billing: BillingModel {
         switch id {
-        case "openrouter", "deepseek", "claude-api", "openai-api", "kimi", "vercel-ai-gateway", "minimax", "zai", "dashscope": return .prepaid
+        case "openrouter", "deepseek", "claude-api", "openai-api", "kimi", "vercel-ai-gateway", "minimax", "zai", "dashscope", "xai", "x-api", "fal", "stability": return .prepaid
         case "codex", "claude-subscription", "elevenlabs": return .allowance
         case "azure-subscription", "neon", "azure", "bedrock", "vertex", "aws", "gcp", "digitalocean", "hetzner", "railway", "fly", "render", "other-cloud",
-             "groq", "mistral", "together", "fireworks", "replicate", "huggingface", "fal", "xai", "perplexity-api", "stability", "gemini-api":
+             "groq", "mistral", "together", "fireworks", "replicate", "huggingface", "perplexity-api", "gemini-api":
             return .payAsYouGo
         default: return .subscription
         }
@@ -77,9 +77,9 @@ public enum Catalogue {
             .init(id: "chatgpt", name: "ChatGPT subscription", category: .subscriptions, status: .manual, evidence: .unverified,
                   method: "Confirmed payments and renewal schedule", capabilities: "Record payments, refunds and expected renewal",
                   limitation: "OpenAI offers no API for consumer billing, so record payments here. For your live plan and Codex limits, connect ChatGPT & Codex. A plan shared with Codex is a single subscription expense.", source: nil),
-            .init(id: "cursor", name: "Cursor", category: .subscriptions, status: .manual, evidence: .partial,
-                  method: "Manual personal records; team API planned", capabilities: "Record payments and expected renewal",
-                  limitation: "A team Admin API is documented. Personal billing and allowance access have not been established.", source: URL(string: "https://prod.cursor.com/docs/account/teams/admin-api")),
+            .init(id: "cursor", name: "Cursor", category: .subscriptions, status: .ready, evidence: .documented,
+                  method: "Team Admin API key · or Manual Records for personal plans", capabilities: "Live team cycle on-demand and overall spend via Admin API; manual payments and renewals for personal plans",
+                  limitation: "Live connection requires a Cursor Team or Enterprise Admin API key (POST /teams/spend). Individual Pro/Ultra plans have no billing API — choose Manual Records when adding a personal Cursor account.", source: URL(string: "https://cursor.com/docs/account/teams/admin-api")),
             .init(id: "gemini-api", name: "Gemini API / AI Studio", category: .providers, status: .planned, evidence: .partial,
                   method: "Cloud Billing / AI Studio route under investigation", capabilities: "Planned: project costs and credit tracking",
                   limitation: "AI Studio prepay balance and Cloud Billing are distinct views. Exact access routes remain unverified.", source: URL(string: "https://ai.google.dev/gemini-api/docs/billing")),
@@ -94,13 +94,33 @@ public enum Catalogue {
                   limitation: "No route to the For You algorithm was established by the research. No browser session is read.", source: nil)
         ]
         let providers = [
-            ("perplexity-api", "Perplexity API"), ("xai", "xAI / Grok API"), ("groq", "Groq"),
-            ("mistral", "Mistral"), ("together", "Together AI"), ("fireworks", "Fireworks AI"),
-            ("replicate", "Replicate"), ("huggingface", "Hugging Face"), ("fal", "fal"),
-            ("stability", "Stability AI"), ("dashscope", "Alibaba / DashScope"),
+            ("perplexity-api", "Perplexity API"), ("groq", "Groq"),
+            ("mistral", "Mistral"), ("together", "Together AI"),
+            ("replicate", "Replicate"), ("huggingface", "Hugging Face"),
+            ("dashscope", "Alibaba / DashScope"),
             ("minimax", "MiniMax"), ("zai", "Z.ai"),
             ("azure", "Azure AI / Foundry (manual)"), ("bedrock", "AWS Bedrock"), ("vertex", "Google Vertex AI")
         ]
+        items.append(.init(id: "xai", name: "xAI / Grok API", category: .providers, status: .ready, evidence: .documented,
+                           method: "Team ID and Management API key · read-only prepaid balance",
+                           capabilities: "Live prepaid credit balance in US dollars and reported top-up history; detects later top-ups",
+                           limitation: "Requires an xAI Team ID and Management API key from console.x.ai > Settings > Management Keys (not a standard inference key). Unifai only sends GET /v1/billing/teams/{team_id}/prepaid/balance. Grok consumer subscriptions are billed separately.",
+                           source: URL(string: "https://docs.x.ai/docs/management-api")))
+        items.append(.init(id: "fal", name: "fal", category: .providers, status: .ready, evidence: .documented,
+                           method: "API key with Billing Read · read-only balance request",
+                           capabilities: "Live prepaid credit balance and currency; detects later top-ups",
+                           limitation: "Requires a fal API key with billing read access (BILLING, READONLY or FULL preset). Unifai only sends GET /v1/account/billing?expand=credits. Import receipts for payment history.",
+                           source: URL(string: "https://docs.fal.ai/platform-apis/v1/account/billing")))
+        items.append(.init(id: "fireworks", name: "Fireworks AI", category: .providers, status: .ready, evidence: .documented,
+                           method: "Account ID and API key · read-only billing summary",
+                           capabilities: "Live month-to-date cost by category and day from Fireworks billing summary",
+                           limitation: "Requires your Fireworks Account ID and API key. Unifai only sends GET /v1/accounts/{account_id}/billing/summary with daily granularity. Invoiced totals stay separate until imported.",
+                           source: URL(string: "https://docs.fireworks.ai/api-reference/get-billing-summary")))
+        items.append(.init(id: "stability", name: "Stability AI", category: .providers, status: .ready, evidence: .documented,
+                           method: "API key · one read-only balance request",
+                           capabilities: "Live credit balance with approximate USD reference (100 credits = US$1)",
+                           limitation: "Unifai only sends GET /v1/user/balance. Credits stay separate from cash paid; record or import receipts for purchases.",
+                           source: URL(string: "https://platform.stability.ai/docs/api-reference#tag/User/paths/~1v1~1user~1balance/get")))
         items.append(.init(id: "kimi", name: "Kimi API (Moonshot)", category: .providers, status: .ready, evidence: .documented,
                            method: "API key · one read-only balance request", capabilities: "Available, cash and voucher balance in US dollars",
                            limitation: "Uses platform.kimi.ai keys; China platform keys are not accepted. No payment history, so record top-ups from receipts.",
@@ -113,8 +133,18 @@ public enum Catalogue {
                            method: "API key · one read-only subscription request", capabilities: "Plan, characters used against the allowance, and when it resets",
                            limitation: "Shows usage, not money; record the subscription as a schedule so renewals count toward spend.",
                            source: URL(string: "https://elevenlabs.io/docs/api-reference/user/subscription/get")))
+        items.append(.init(id: "gemini-consumer", name: "Google AI (Gemini Pro / Ultra)", category: .subscriptions, status: .manual, evidence: .unverified,
+                           method: "Manual confirmed records and renewal schedule",
+                           capabilities: "Record Google AI Pro / Ultra, Gemini and Antigravity subscription payments, credit top-ups and monthly renewals",
+                           limitation: "Google offers no public API for personal Google One / Google AI subscription billing, and Antigravity CLI does not expose a non-interactive JSON quota command. Keep Gemini API and Vertex AI billing separate.",
+                           source: nil))
+        items.append(.init(id: "grok-subscription", name: "Grok / SuperGrok & Grok Bot", category: .subscriptions, status: .manual, evidence: .unverified,
+                           method: "Manual confirmed records and renewal schedule",
+                           capabilities: "Record Grok Premium / SuperGrok / Grok Bot subscription payments, extra usage top-ups and monthly renewals",
+                           limitation: "xAI offers no public API for consumer Grok, SuperGrok or Grok Bot subscriptions or weekly usage pools. Keep xAI Developer Console API credits separate under xAI / Grok API.",
+                           source: nil))
         let tools = [
-            ("copilot", "GitHub Copilot"), ("gemini-consumer", "Gemini subscription"), ("gemini-cli", "Gemini CLI"),
+            ("copilot", "GitHub Copilot"), ("gemini-cli", "Gemini CLI"),
             ("windsurf", "Windsurf"), ("opencode", "OpenCode"), ("cline", "Cline"), ("roo", "Roo Code"),
             ("continue", "Continue"), ("zed", "Zed"), ("kiro", "Kiro"), ("perplexity", "Perplexity subscription"),
             ("local", "Local inference"), ("custom", "Custom service")
@@ -125,6 +155,11 @@ public enum Catalogue {
                                capabilities: "Record payments and expected subscription renewals",
                                limitation: "Automatic billing, balances and allowance access have not been verified or implemented. Local usage paid through another provider must not be counted again.", source: nil))
         }
+        items.append(.init(id: "x-api", name: "X Developer Console", category: .cloud, status: .ready, evidence: .documented,
+                           method: "App-only Bearer Token · read-only credits request",
+                           capabilities: "Live prepaid, promotional and total X API credit balances in US dollars; detects later top-ups",
+                           limitation: "Uses an X Developer Platform Bearer Token from console.x.com. Unifai only sends GET /2/usage/credits. Pay-per-use developer credits only; X Premium and Grok consumer subscriptions are billed separately.",
+                           source: URL(string: "https://docs.x.com/x-api/usage/credits")))
         items.append(.init(id: "azure-subscription", name: "Azure subscriptions", category: .cloud, status: .ready, evidence: .documented,
                            method: "Local Azure CLI · your existing az login", capabilities: "Month-to-date spend per currency across enabled subscriptions, with the top services (VMs, storage, Foundry models)",
                            limitation: "Reads through the Azure CLI on this Mac (az rest to the Cost Management query API), so install it and run az login first. Unifai stores no Azure credential. Costs can lag by several hours; credits and invoices are not included.",

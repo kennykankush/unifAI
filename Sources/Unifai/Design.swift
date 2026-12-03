@@ -47,7 +47,7 @@ enum Palette {
         case "neon", "supabase": return [0x0A4D3C, 0x0F9A72, 0x2FD9A0]
         case "aws": return [0x9A5A0C, 0xD18419, 0xEFA53A]
         case "gcp": return [0x1F5BC6, 0x2F8E5A, 0xE0A93A]
-        case "cursor", "github-releases", "github-private", "github-stars", "github-billing", "github-org-billing", "copilot", "x-accounts", "x-for-you", "xai", "vercel", "vercel-ai-gateway":
+        case "cursor", "github-releases", "github-private", "github-stars", "github-billing", "github-org-billing", "copilot", "x-accounts", "x-for-you", "xai", "grok-subscription", "x-api", "vercel", "vercel-ai-gateway":
             return [0x23242B, 0x383A45, 0x5A5D6B]
         case nil: return [0x2C2D36, 0x41434F, 0x6A6D7C]
         default:
@@ -82,7 +82,7 @@ enum Logos {
         case "github-releases", "github-private", "github-stars": return "github"
         case "copilot": return "githubcopilot"
         case "perplexity-api", "perplexity": return "perplexity-color"
-        case "xai": return "xai"
+        case "xai", "grok-subscription": return "xai"
         case "groq": return "groq"
         case "mistral": return "mistral-color"
         case "together": return "together-color"
@@ -119,7 +119,7 @@ enum Logos {
 
     static func fallbackSymbol(for integrationID: String) -> String {
         switch integrationID {
-        case "x-accounts", "x-for-you": return "at"
+        case "x-accounts", "x-for-you", "x-api": return "at"
         case "rss": return "dot.radiowaves.up.forward"
         case "status": return "waveform.path.ecg"
         case "papers": return "doc.text"
@@ -571,7 +571,7 @@ struct WalletCard: View {
                 }
                 Spacer(minLength: 8)
                 Text(name).font(.system(size: 15, weight: .bold)).lineLimit(1).truncationMode(.tail)
-                Text([account.label, account.snapshot?.plan ?? (account.billingScope.isEmpty ? nil : account.billingScope)].compactMap { $0 }.joined(separator: " · "))
+                Text([account.label, account.snapshot?.plan ?? (account.billingScope.isEmpty ? nil : account.billingScope), account.loginDisplay].compactMap { $0 }.joined(separator: " · "))
                     .font(.system(size: 12, weight: .medium)).opacity(0.75).lineLimit(1)
                     .padding(.bottom, 10)
                 // Fixed slot: a taller amount block (meters, two windows) must not push the name up.

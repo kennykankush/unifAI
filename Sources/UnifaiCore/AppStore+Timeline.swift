@@ -158,27 +158,70 @@ public extension AppStore {
 
 public extension PersistentState {
     /// A prompt for a coding agent with mail access: find the receipts that confirm these entries
-    /// and return a CSV Unifai can import.
+    /// and return a CSV Unifai can import (including login identity hints so the agent checks the right inbox).
     func receiptRequest(for records: [PaymentRecord]) -> String {
         let day = DateFormatter()
         day.locale = Locale(identifier: "en_US_POSIX"); day.dateFormat = "yyyy-MM-dd"
         let lines = records.map { record -> String in
             let account = accounts.first { $0.id == record.accountID }
             let provider = account.flatMap { Catalogue.integration($0.integrationID)?.name } ?? "Unknown provider"
-            return "- \(day.string(from: record.paidAt)) · \(provider) · account=\(account?.integrationID ?? "") · account_label=\(account?.label ?? "") · \(record.description) · about \(record.money.plainText)"
+            let login = account?.loginDisplay.map { " · login=\($0)" } ?? ""
+            return "- \(day.string(from: record.paidAt)) · \(provider) · account=\(account?.integrationID ?? "") · account_label=\(account?.label ?? "")\(login) · \(record.description) · about \(record.money.plainText)"
         }
         return """
         Find the receipts or invoices for these charges in my email or billing pages:
 
         \(lines.joined(separator: "\n"))
 
-        Reply with a CSV for Unifai's Import CSV, one row per receipt, with this header:
+        Reply with a CSV for Unifai's Paste / Import Receipts, one row per receipt, with this header:
         date,description,amount,currency,kind,account,account_label,reference
 
         Use the charged amount and currency from the receipt, kind top-up for credit purchases, subscription for plans, usage for invoices, or refund. \
-        Use account as the provider id (for example deepseek, openrouter, codex, claude-subscription, azure-subscription, openai-api), \
+        Use account as the provider id (for example deepseek, openrouter, codex, claude-subscription, gemini-consumer, grok-subscription, xai, x-api, azure-subscription, openai-api), \
         account_label as the wallet label, and reference as the receipt or invoice number. \
         Leave out anything you cannot find rather than guessing.
+        """
+    }
+
+    /// Close-the-month receipt prompt covering both unconfirmed records in `month` and active subscriptions
+    /// without a confirmed charge logged in that month.
+    func monthReceiptRequest(for month: Date) -> String {
+        let calendar = Calendar.current
+        let interval = calendar.dateInterval(of: .month, for: month) ?? DateInterval(start: month, duration: 0)
+        let monthTitle = interval.start.formatted(.dateTime.month(.wide).year())
+        let monthPayments = payments.filter { $0.paidAt >= interval.start && $0.paidAt < interval.end }
+        let unconfirmed = monthPayments.filter(\.autoRecorded).sorted { $0.paidAt < $1.paidAt }
+        let confirmedAccountIDs = Set(monthPayments.filter { !$0.autoRecorded }.compactMap(\.accountID))
+        let missingPlans = subscriptions.filter { plan in
+            !plan.isPaused(at: interval.start) && (plan.accountID.map { !confirmedAccountIDs.contains($0) } ?? true)
+        }
+        let day = DateFormatter(); day.locale = Locale(identifier: "en_US_POSIX"); day.dateFormat = "yyyy-MM-dd"
+        var bullets: [String] = unconfirmed.map { record in
+            let account = accounts.first { $0.id == record.accountID }
+            let provider = account.flatMap { Catalogue.integration($0.integrationID)?.name } ?? "Unknown provider"
+            let login = account?.loginDisplay.map { " · login=\($0)" } ?? ""
+            return "- [Unconfirmed] \(day.string(from: record.paidAt)) · \(provider) · account=\(account?.integrationID ?? "") · account_label=\(account?.label ?? "")\(login) · \(record.description) · about \(record.money.plainText)"
+        }
+        bullets += missingPlans.map { plan in
+            let account = accounts.first { $0.id == plan.accountID }
+            let provider = account.flatMap { Catalogue.integration($0.integrationID)?.name } ?? plan.name
+            let login = account?.loginDisplay.map { " · login=\($0)" } ?? ""
+            return "- [Check if billed in \(monthTitle)] \(provider) · account=\(account?.integrationID ?? "") · account_label=\(account?.label ?? "")\(login) · \(plan.name) · expected \(plan.price.plainText)"
+        }
+        let scope = bullets.isEmpty
+            ? "- Check my email and billing portals for any AI, developer-tool or cloud receipts in \(monthTitle)."
+            : bullets.joined(separator: "\n")
+        return """
+        Help me close my AI & developer expenses for \(monthTitle). Find receipts or invoices for these items:
+
+        \(scope)
+
+        Reply with a CSV for Unifai's Paste / Import Receipts, one row per receipt, with this header:
+        date,description,amount,currency,kind,account,account_label,reference
+
+        Use the exact charged amount and currency from each receipt, kind subscription, top-up, usage or refund, \
+        account as the provider id, account_label as the wallet label, and reference as the receipt or invoice number. \
+        Skip anything not actually charged in \(monthTitle).
         """
     }
 }

@@ -41,6 +41,9 @@ public struct BalanceClient {
         if integrationID == "cloudflare" { return try await CloudflareUsageClient(session: session).fetch(credential: credential, now: now) }
         if integrationID == "digitalocean" { return try await DigitalOceanBillingClient(session: session).fetch(credential: credential, now: now) }
         if integrationID == "supabase" { return try await SupabaseInventoryClient(session: session).fetch(credential: credential, now: now) }
+        if integrationID == "xai" { return try await XAIBillingClient(session: session).fetch(credential: credential, now: now) }
+        if integrationID == "fireworks" { return try await FireworksBillingClient(session: session).fetch(credential: credential, now: now) }
+        if integrationID == "cursor" { return try await CursorSpendClient(session: session).fetch(credential: credential, now: now) }
         let endpoint: String
         switch integrationID {
         case "openrouter": endpoint = "https://openrouter.ai/api/v1/credits"
@@ -48,6 +51,9 @@ public struct BalanceClient {
         case "kimi": endpoint = "https://api.moonshot.ai/v1/users/me/balance"
         case "vercel-ai-gateway": endpoint = "https://ai-gateway.vercel.sh/v1/credits"
         case "elevenlabs": endpoint = "https://api.elevenlabs.io/v1/user/subscription"
+        case "x-api": endpoint = "https://api.x.com/2/usage/credits"
+        case "fal": endpoint = "https://api.fal.ai/v1/account/billing?expand=credits"
+        case "stability": endpoint = "https://api.stability.ai/v1/user/balance"
         case "openai-api":
             // Costs for the last 30 full and partial UTC days, one bucket per day.
             var calendar = Calendar(identifier: .gregorian); calendar.timeZone = TimeZone(identifier: "UTC")!
@@ -64,6 +70,8 @@ public struct BalanceClient {
         request.httpMethod = "GET"
         if integrationID == "elevenlabs" {
             request.setValue(credential, forHTTPHeaderField: "xi-api-key")
+        } else if integrationID == "fal" {
+            request.setValue("Key \(credential)", forHTTPHeaderField: "Authorization")
         } else if integrationID == "claude-api" {
             request.setValue(credential, forHTTPHeaderField: "x-api-key")
             request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
@@ -80,6 +88,10 @@ public struct BalanceClient {
             throw ValidationError.message("Anthropic refused the key. The Cost API needs an Admin key (sk-ant-admin01-...) from Console > Settings > Admin keys, which requires an organization rather than an individual account.")
         case 401 where integrationID == "openai-api", 403 where integrationID == "openai-api":
             throw ValidationError.message("OpenAI refused the key. The Costs API needs an organization Admin key (sk-admin-...) from platform.openai.com > Settings > Organization > Admin keys.")
+        case 401 where integrationID == "x-api", 403 where integrationID == "x-api":
+            throw ValidationError.message("X refused the bearer token. Check your App-only Bearer Token from console.x.com.")
+        case 401 where integrationID == "fal", 403 where integrationID == "fal":
+            throw ValidationError.message("fal refused the key. Use an API key with billing read permission (BILLING, READONLY or FULL preset).")
         case 401, 403: throw ConnectorError.authorization
         case 429: throw ConnectorError.rateLimited
         default: throw ConnectorError.unavailable(response.statusCode)
@@ -88,6 +100,54 @@ public struct BalanceClient {
     }
     public static func decode(integrationID: String, data: Data, source: URL, now: Date = .now) throws -> BalanceSnapshot {
         do {
+            if integrationID == "fal" {
+                struct Body: Decodable {
+                    struct Credits: Decodable { let current_balance: Decimal; let currency: String }
+                    let username: String?
+                    let credits: Credits
+                }
+                let body = try JSONDecoder().decode(Body.self, from: data)
+                let currency = body.credits.currency.uppercased()
+                guard !body.credits.current_balance.isNaN, Money.validCurrency(currency) else { throw ConnectorError.invalidResponse }
+                let net = body.credits.current_balance.rounded2
+                let available = max(Decimal(0), net)
+                var details: [BalanceDetail] = [BalanceDetail("Current balance", Money(net, currency))]
+                if net < 0 { details.append(BalanceDetail("Overdrawn balance", Money(net, currency))) }
+                var snapshot = BalanceSnapshot(balances: [Money(available, currency)], details: details, observedAt: now, source: source,
+                                               coverage: "fal prepaid credit balance at retrieval. No payment history is included; record or import receipts to confirm top-ups.")
+                if let username = body.username, !username.isEmpty { snapshot.providerScope = "fal:\(username.lowercased())" }
+                return snapshot
+            }
+            if integrationID == "stability" {
+                struct Body: Decodable { let credits: Decimal }
+                let body = try JSONDecoder().decode(Body.self, from: data)
+                guard !body.credits.isNaN, body.credits >= 0 else { throw ConnectorError.invalidResponse }
+                let approxUSD = (body.credits / 100).rounded2
+                return BalanceSnapshot(balances: [Money(body.credits.rounded2, "CREDITS")],
+                                       details: [BalanceDetail("Approx. USD (100 credits = $1)", Money(approxUSD, "USD"))],
+                                       observedAt: now, source: source,
+                                       coverage: "Stability AI remaining credits at retrieval (100 credits = US$1.00 reference rate). Credits stay separate from money paid; import receipts for purchases.")
+            }
+            if integrationID == "x-api" {
+                struct Body: Decodable {
+                    struct Credits: Decodable {
+                        let total_balance: Decimal
+                        let prepaid_balance: Decimal
+                        let free_balance: Decimal?
+                    }
+                    let data: Credits
+                }
+                let body = try JSONDecoder().decode(Body.self, from: data).data
+                guard !body.total_balance.isNaN, body.total_balance >= 0,
+                      !body.prepaid_balance.isNaN,
+                      body.free_balance.map({ !$0.isNaN && $0 >= 0 }) ?? true else { throw ConnectorError.invalidResponse }
+                var details: [BalanceDetail] = [BalanceDetail("Purchased balance", Money(body.prepaid_balance.rounded2, "USD"))]
+                if let free = body.free_balance, free > 0 {
+                    details.append(BalanceDetail("Promotional balance", Money(free.rounded2, "USD")))
+                }
+                return BalanceSnapshot(balances: [Money(body.total_balance.rounded2, "USD")], details: details, observedAt: now, source: source,
+                                       coverage: "X Developer Platform pay-per-use credit balance (USD) at retrieval. Total balance is clamped at zero; purchased balance can go negative when overdrawn. No payment history is included; record or import receipts to confirm top-ups.")
+            }
             if integrationID == "kimi" {
                 // Kimi Open Platform (platform.kimi.ai): balances in US dollars as numbers.
                 struct Body: Decodable { struct Balance: Decodable { let available_balance: Decimal; let voucher_balance: Decimal?; let cash_balance: Decimal? }; let data: Balance }
@@ -985,5 +1045,314 @@ public struct AzureCostClient {
         }
         guard amount >= median * 2, amount - median >= 1 else { return nil }
         return CostAnomaly(service: service, day: latest, amount: Money(amount.rounded2, currency), typical: Money(median.rounded2, currency))
+    }
+}
+
+/// Reads an xAI Developer Console team's prepaid credit balance and returned ledger changes through
+/// the xAI Management API (`GET /v1/billing/teams/{team_id}/prepaid/balance`).
+/// Values are in USD cents with ledger sign: negative values represent available credit / top-ups,
+/// and positive values represent usage deductions or overdrawn amounts.
+public struct XAIBillingClient {
+    private let session: URLSession
+    public init(session: URLSession = BalanceClient.privateSession()) { self.session = session }
+    public static let source = URL(string: "https://console.x.ai")!
+
+    struct CentsValue: Decodable {
+        let cents: Decimal
+        init(from decoder: Decoder) throws {
+            let container = try decoder.singleValueContainer()
+            if let text = try? container.decode(String.self) {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.count <= 30,
+                      trimmed.range(of: #"^-?[0-9]+(\.[0-9]{1,6})?$"#, options: .regularExpression) != nil,
+                      let parsed = Decimal(string: trimmed, locale: Locale(identifier: "en_US_POSIX")),
+                      !parsed.isNaN else { throw ConnectorError.invalidResponse }
+                cents = parsed
+            } else if let number = try? container.decode(Decimal.self), !number.isNaN {
+                cents = number
+            } else {
+                throw ConnectorError.invalidResponse
+            }
+        }
+    }
+
+    struct BalanceResponse: Decodable {
+        struct Amount: Decodable { let val: CentsValue }
+        struct Change: Decodable {
+            let changeOrigin: String?
+            let topupStatus: String?
+            let amount: Amount?
+        }
+        let total: Amount
+        let changes: [Change]?
+    }
+
+    public func fetch(credential: String, now: Date = .now) async throws -> BalanceSnapshot {
+        let key = try ScopedToken.decode(credential, integration: "xai")
+        var components = URLComponents()
+        components.scheme = "https"; components.host = "management-api.x.ai"
+        components.path = "/v1/billing/teams/\(key.scope)/prepaid/balance"
+        guard let url = components.url else { throw ConnectorError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(key.token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ConnectorError.invalidResponse }
+        switch http.statusCode {
+        case 200..<300: break
+        case 401, 403:
+            throw ValidationError.message("xAI refused access. Check the Team ID and make sure you entered a Management API key (console.x.ai > Settings > Management Keys), not a standard inference API key.")
+        case 404:
+            throw ValidationError.message("xAI did not find that team's prepaid balance. Check the Team ID in console.x.ai.")
+        case 429: throw ConnectorError.rateLimited
+        default: throw ConnectorError.unavailable(http.statusCode)
+        }
+        return try Self.decode(data, teamID: key.scope, now: now)
+    }
+
+    public static func decode(_ data: Data, teamID: String, now: Date = .now) throws -> BalanceSnapshot {
+        let body: BalanceResponse
+        do { body = try JSONDecoder().decode(BalanceResponse.self, from: data) }
+        catch { throw ConnectorError.invalidResponse }
+        let netDollars = (-body.total.val.cents / 100).rounded2
+        let available = max(Decimal(0), netDollars)
+        var details: [BalanceDetail] = []
+        if netDollars < 0 {
+            details.append(BalanceDetail("Overdrawn balance", Money(netDollars, "USD")))
+        }
+        var purchased: Decimal = 0
+        var granted: Decimal = 0
+        var spent: Decimal = 0
+        for change in body.changes ?? [] {
+            guard let cents = change.amount?.val.cents else { continue }
+            if let status = change.topupStatus?.uppercased(), !["SUCCEEDED", "COMPLETED"].contains(status) { continue }
+            switch change.changeOrigin?.uppercased() ?? "" {
+            case "PURCHASE", "AUTO_PURCHASE":
+                if cents < 0 { purchased += -cents / 100 }
+            case "FREE", "PROMO", "PROMOTIONAL", "GRANT", "MANUAL":
+                if cents < 0 { granted += -cents / 100 }
+            case "SPEND", "USAGE":
+                if cents > 0 { spent += cents / 100 }
+            default: break
+            }
+        }
+        if purchased > 0 { details.append(BalanceDetail("Reported credits purchased", Money(purchased.rounded2, "USD"))) }
+        if granted > 0 { details.append(BalanceDetail("Promotional balance", Money(granted.rounded2, "USD"))) }
+        var snapshot = BalanceSnapshot(
+            balances: [Money(available, "USD")],
+            details: details,
+            reportedConsumption: spent > 0 ? [Money(spent.rounded2, "USD")] : [],
+            observedAt: now,
+            source: source,
+            coverage: "xAI Developer Console prepaid credit balance (USD) via the Management API. Ledger cents are converted to dollars; reported purchases and spend reflect entries returned in the balance ledger. Grok consumer subscriptions are billed separately.",
+            consumptionPeriod: spent > 0 ? "Returned ledger" : nil
+        )
+        snapshot.providerScope = "xai:\(teamID.lowercased())"
+        return snapshot
+    }
+}
+
+/// Reads Fireworks AI month-to-date billing summary (`GET /v1/accounts/{account_id}/billing/summary`),
+/// decoding Google-style `{currencyCode, units, nanos}` money objects into accruing spend, service breakdown and daily costs.
+public struct FireworksBillingClient {
+    private let session: URLSession
+    public init(session: URLSession = BalanceClient.privateSession()) { self.session = session }
+    public static let source = URL(string: "https://fireworks.ai/account/billing")!
+
+    struct ProtoMoney: Decodable {
+        let currencyCode: String?
+        let units: Decimal
+        let nanos: Decimal
+        enum CodingKeys: String, CodingKey { case currencyCode, units, nanos }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            currencyCode = try c.decodeIfPresent(String.self, forKey: .currencyCode)
+            func decodeNumber(_ key: CodingKeys) throws -> Decimal {
+                if !c.contains(key) || (try? c.decodeNil(forKey: key)) == true { return 0 }
+                if let num = try? c.decode(Decimal.self, forKey: key), !num.isNaN { return num }
+                if let str = try? c.decode(String.self, forKey: key),
+                   str.range(of: #"^-?[0-9]+$"#, options: .regularExpression) != nil,
+                   let parsed = Decimal(string: str, locale: Locale(identifier: "en_US_POSIX")), !parsed.isNaN { return parsed }
+                throw ConnectorError.invalidResponse
+            }
+            units = try decodeNumber(.units)
+            nanos = try decodeNumber(.nanos)
+        }
+        var decimalAmount: Decimal { units + nanos / Decimal(1_000_000_000) }
+    }
+
+    struct SummaryResponse: Decodable {
+        struct Bucket: Decodable { let startTime: String; let cost: ProtoMoney? }
+        struct LineItem: Decodable {
+            let category: String?
+            let billingCategory: String?
+            let groupingValue: String?
+            let description: String?
+            let totalCost: ProtoMoney?
+            let usageBuckets: [Bucket]?
+        }
+        let lineItems: [LineItem]?
+    }
+
+    public func fetch(credential: String, now: Date = .now) async throws -> BalanceSnapshot {
+        let key = try ScopedToken.decode(credential, integration: "fireworks")
+        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = TimeZone(identifier: "UTC")!
+        let monthStart = calendar.dateInterval(of: .month, for: now)!.start
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now))!
+        var components = URLComponents()
+        components.scheme = "https"; components.host = "api.fireworks.ai"
+        components.path = "/v1/accounts/\(key.scope)/billing/summary"
+        components.queryItems = [
+            URLQueryItem(name: "startTime", value: monthStart.ISO8601Format()),
+            URLQueryItem(name: "endTime", value: tomorrow.ISO8601Format()),
+            URLQueryItem(name: "granularity", value: "DAILY")
+        ]
+        guard let url = components.url else { throw ConnectorError.invalidResponse }
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("Bearer \(key.token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ConnectorError.invalidResponse }
+        switch http.statusCode {
+        case 200..<300: break
+        case 401, 403:
+            throw ValidationError.message("Fireworks refused access. Check your Account ID and API key.")
+        case 404:
+            throw ValidationError.message("Fireworks did not find that Account ID. Check the Account ID in your Fireworks console.")
+        case 429: throw ConnectorError.rateLimited
+        default: throw ConnectorError.unavailable(http.statusCode)
+        }
+        return try Self.decode(data, accountID: key.scope, now: now)
+    }
+
+    public static func decode(_ data: Data, accountID: String, now: Date = .now) throws -> BalanceSnapshot {
+        let body: SummaryResponse
+        do { body = try JSONDecoder().decode(SummaryResponse.self, from: data) }
+        catch { throw ConnectorError.invalidResponse }
+        var totals: [String: Decimal] = [:]
+        var services: [String: [String: Decimal]] = [:]
+        var daily: [String: [String: Decimal]] = [:]
+        for item in body.lineItems ?? [] {
+            guard let cost = item.totalCost else { continue }
+            let currency = (cost.currencyCode ?? "USD").uppercased()
+            guard Money.validCurrency(currency) else { throw ConnectorError.invalidResponse }
+            let amount = cost.decimalAmount
+            guard !amount.isNaN, amount >= 0 else { throw ConnectorError.invalidResponse }
+            totals[currency, default: 0] += amount
+            let rawName = item.groupingValue ?? item.category ?? item.description ?? item.billingCategory ?? "Usage"
+            let label = rawName.components(separatedBy: "/models/").last ?? rawName
+            services[currency, default: [:]][label, default: 0] += amount
+            for bucket in item.usageBuckets ?? [] {
+                guard let bucketCost = bucket.cost else { continue }
+                let dayKey = String(bucket.startTime.prefix(10))
+                guard dayKey.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"#, options: .regularExpression) != nil else { continue }
+                let dayAmount = bucketCost.decimalAmount
+                guard !dayAmount.isNaN, dayAmount >= 0 else { throw ConnectorError.invalidResponse }
+                daily[currency, default: [:]][dayKey, default: 0] += dayAmount
+            }
+        }
+        if totals.isEmpty { totals["USD"] = 0 }
+        let primary = totals.max { $0.value < $1.value }!.key
+        let allServices = (services[primary] ?? [:]).filter { $0.value > 0 }
+            .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
+            .map { CostLine(name: $0.key, cost: Money($0.value.rounded2, primary)) }
+        let top = allServices.prefix(3).map { BalanceDetail($0.name, $0.cost) }
+        var snapshot = BalanceSnapshot(
+            balances: [],
+            details: Array(top),
+            reportedConsumption: totals.keys.sorted().map { Money(totals[$0]!.rounded2, $0) },
+            observedAt: now,
+            source: source,
+            coverage: "Month-to-date billed summary from Fireworks AI (UTC). Invoices and settled payments remain separate until imported.",
+            consumptionPeriod: "This month"
+        )
+        snapshot.services = allServices.isEmpty ? nil : allServices
+        let dayMap = daily[primary] ?? [:]
+        snapshot.dailyCosts = dayMap.isEmpty ? nil : dayMap.keys.sorted().map { DailyCost(day: $0, amount: dayMap[$0]!.rounded2) }
+        snapshot.providerScope = "fireworks:\(accountID.lowercased())"
+        return snapshot
+    }
+}
+
+/// Reads Cursor Team/Enterprise billing-cycle spend (`POST https://api.cursor.com/teams/spend`)
+/// using HTTP Basic Auth (`AdminKey:`). Member emails and names are discarded for privacy.
+public struct CursorSpendClient {
+    private let session: URLSession
+    public init(session: URLSession = BalanceClient.privateSession()) { self.session = session }
+    public static let source = URL(string: "https://cursor.com/dashboard?tab=billing")!
+
+    struct Response: Decodable {
+        struct Member: Decodable {
+            let spendCents: Decimal?
+            let overallSpendCents: Decimal?
+            let fastPremiumRequests: Int?
+        }
+        let teamMemberSpend: [Member]
+        let subscriptionCycleStart: Int64?
+    }
+
+    public func fetch(credential: String, now: Date = .now) async throws -> BalanceSnapshot {
+        let url = URL(string: "https://api.cursor.com/teams/spend")!
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        let basic = Data("\(credential):".utf8).base64EncodedString()
+        request.setValue("Basic \(basic)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = Data("{}".utf8)
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else { throw ConnectorError.invalidResponse }
+        switch http.statusCode {
+        case 200..<300: break
+        case 401, 403:
+            throw ValidationError.message("Cursor refused the Admin API key. Live connection requires a Cursor Team or Enterprise Admin API key; for personal Pro plans, switch this wallet to Manual Records.")
+        case 429: throw ConnectorError.rateLimited
+        default: throw ConnectorError.unavailable(http.statusCode)
+        }
+        return try Self.decode(data, now: now)
+    }
+
+    public static func decode(_ data: Data, now: Date = .now) throws -> BalanceSnapshot {
+        let body: Response
+        do { body = try JSONDecoder().decode(Response.self, from: data) }
+        catch { throw ConnectorError.invalidResponse }
+        var onDemandCents: Decimal = 0
+        var overallCents: Decimal = 0
+        var fastRequests = 0
+        for member in body.teamMemberSpend {
+            if let s = member.spendCents {
+                guard !s.isNaN, s >= 0 else { throw ConnectorError.invalidResponse }
+                onDemandCents += s
+            }
+            if let o = member.overallSpendCents {
+                guard !o.isNaN, o >= 0 else { throw ConnectorError.invalidResponse }
+                overallCents += o
+            }
+            if let r = member.fastPremiumRequests, r > 0 { fastRequests += r }
+        }
+        let onDemand = Money((onDemandCents / 100).rounded2, "USD")
+        let overall = Money((overallCents / 100).rounded2, "USD")
+        let period: String
+        if let startMs = body.subscriptionCycleStart {
+            let start = Date(timeIntervalSince1970: TimeInterval(startMs) / 1000)
+            period = "Cycle since \(start.formatted(date: .abbreviated, time: .omitted))"
+        } else {
+            period = "Current billing cycle"
+        }
+        var meters: [ProviderUsage.Meter] = [
+            .init(name: "Active team members", quantity: Decimal(body.teamMemberSpend.count), unit: "members")
+        ]
+        if fastRequests > 0 {
+            meters.append(.init(name: "Fast premium requests", quantity: Decimal(fastRequests), unit: "requests"))
+        }
+        var details: [BalanceDetail] = []
+        if overall.amount > 0 { details.append(BalanceDetail("Overall cycle spend", overall)) }
+        let note = "Aggregated Cursor Team spend from the Admin API. Member identities are not stored. Kept separate from settled payment totals; import invoices or record renewals for cash paid."
+        var snapshot = BalanceSnapshot(balances: [], observedAt: now, source: source, coverage: note)
+        snapshot.providerUsage = ProviderUsage(period: period, costLabel: "On-demand spend", costs: [onDemand],
+                                               meters: meters, details: details, note: note)
+        return snapshot
     }
 }

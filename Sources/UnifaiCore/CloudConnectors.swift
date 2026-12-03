@@ -26,7 +26,7 @@ public struct ProviderUsage: Codable, Hashable {
 public struct ScopedToken: Codable {
     public let scope: String
     public let token: String
-    public static let integrations = ["github-billing", "github-org-billing", "cloudflare", "supabase"]
+    public static let integrations = ["github-billing", "github-org-billing", "cloudflare", "supabase", "xai", "fireworks"]
     public static func encode(scope: String, token: String, integration: String) throws -> String {
         let key = ScopedToken(scope: scope.trimmingCharacters(in: .whitespacesAndNewlines), token: token.trimmingCharacters(in: .whitespacesAndNewlines))
         try key.validate(integration)

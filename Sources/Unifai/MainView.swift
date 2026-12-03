@@ -29,7 +29,7 @@ enum Destination: String, CaseIterable, Identifiable {
 enum Editor: Identifiable {
     case monthlyReview(Date)
     case mcpActivity
-    case account(Integration, ConnectedAccount?), payment(PaymentRecord?), subscription(SubscriptionSchedule?), repository, coverage, settings, wallet(UUID), breakdown(Bool, String), backups
+    case account(Integration, ConnectedAccount?), payment(PaymentRecord?), subscription(SubscriptionSchedule?, Bool), repository, coverage, settings, wallet(UUID), breakdown(Bool, String), backups, receiptImport
     var id: String {
         switch self {
         case .monthlyReview(let date): return "review-\(MonthlyReview.monthKey(date))"
@@ -37,9 +37,10 @@ enum Editor: Identifiable {
         case .wallet(let id): return "wallet-\(id)"
         case .breakdown(let month, let currency): return "breakdown-\(month)-\(currency)"
         case .backups: return "backups"
+        case .receiptImport: return "receipt-import"
         case .account(let integration, let account): return "account-\(integration.id)-\(account?.id.uuidString ?? "new")"
         case .payment(let record): return "payment-\(record?.id.uuidString ?? "new")"
-        case .subscription(let record): return "subscription-\(record?.id.uuidString ?? "new")"
+        case .subscription(let record, let resuming): return "subscription-\(record?.id.uuidString ?? "new")-\(resuming ? "resume" : "edit")"
         case .repository: return "repository"
         case .coverage: return "coverage"
         case .settings: return "settings"
@@ -65,6 +66,7 @@ struct MainView: View {
     @State private var timelinePage = 0
     @State private var connectorTab = "Services"
     @State private var paymentFilter = "All"
+    @State private var walletLoginFilter = "All"
     @State private var copiedRequest = false
     @FocusState private var searchFocused: Bool
     @State private var searchActive = false
@@ -153,13 +155,14 @@ struct MainView: View {
             case .mcpActivity: MCPActivityView()
             case .account(let integration, let account): AccountEditor(integration: integration, account: account)
             case .payment(let record): PaymentEditor(record: record)
-            case .subscription(let schedule): SubscriptionEditor(schedule: schedule)
+            case .subscription(let schedule, let resuming): SubscriptionEditor(schedule: schedule, resuming: resuming)
             case .repository: RepositoryEditor()
             case .coverage: CoverageEditor()
             case .settings: SettingsEditor()
             case .wallet(let id): WalletDetail(accountID: id)
             case .breakdown(let month, let currency): SpendingBreakdownView(monthOnly: month, currency: currency)
             case .backups: BackupsView()
+            case .receiptImport: ReceiptImportSheet()
             }
         }
         .alert("Unifai", isPresented: Binding(get: { store.notice != nil }, set: { if !$0 { store.notice = nil } })) {
@@ -252,7 +255,7 @@ struct MainView: View {
     private func navSignal(_ item: Destination) -> Color? {
         switch item {
         case .accounts: return store.state.accounts.contains(where: needsAttention) ? Palette.warning : nil
-        case .subscriptions: return store.state.subscriptions.contains { daysUntil($0.nextRenewal) <= 7 } ? Palette.lime : nil
+        case .subscriptions: return store.state.subscriptions.contains { $0.willRenew() && daysUntil($0.nextRenewal) <= 7 } ? Palette.lime : nil
         case .timeline: return (store.state.events ?? []).contains { $0.important && $0.kind != .release && $0.date > .now.addingTimeInterval(-86400) } ? Palette.lime : nil
         default: return nil
         }
@@ -444,7 +447,7 @@ struct MainView: View {
             Button { editor = .payment(nil) } label: { Label("Add Payment", systemImage: "plus") }
                 .buttonStyle(PillButtonStyle(kind: .lime)).keyboardShortcut("n")
         case .subscriptions:
-            Button { editor = .subscription(nil) } label: { Label("Add Subscription", systemImage: "plus") }
+            Button { editor = .subscription(nil, false) } label: { Label("Add Subscription", systemImage: "plus") }
                 .buttonStyle(PillButtonStyle(kind: .lime)).keyboardShortcut("n")
         case .timeline:
             Button { editor = .repository } label: { Label("Follow Repository", systemImage: "plus") }
@@ -520,7 +523,7 @@ struct MainView: View {
                     SectionHeading(title: "My Wallets", subtitle: "\(store.state.accounts.count)") { SeeAllButton { destination = .accounts } }
                     ScrollView(.horizontal) {
                         HStack(spacing: 16) {
-                            ForEach(store.state.accounts.filter { matches($0.label, integrationName($0)) }) { account in
+                            ForEach(store.state.accounts.filter { matches($0.label, integrationName($0), $0.loginIdentity ?? "", $0.loginMethod ?? "") }) { account in
                                 WalletCard(account: account, paid: paidTotals(for: account))
                                     .frame(width: 290)
                                     .onTapGesture { editor = .wallet(account.id) }
@@ -662,7 +665,7 @@ struct MainView: View {
             Button(action: refreshAll) { Label("Refresh Balances", systemImage: "arrow.clockwise") }
                 .buttonStyle(PillButtonStyle())
                 .disabled(store.loadFailure != nil || !store.state.accounts.contains { $0.mode == .live } || !store.refreshingAccounts.isEmpty)
-            Button { editor = .subscription(nil) } label: { Label("Add Renewal", systemImage: "calendar.badge.plus") }.buttonStyle(PillButtonStyle())
+            Button { editor = .subscription(nil, false) } label: { Label("Add Renewal", systemImage: "calendar.badge.plus") }.buttonStyle(PillButtonStyle())
             Button { editor = .repository } label: { Label("Follow Repo", systemImage: "shippingbox") }.buttonStyle(PillButtonStyle())
             if !store.refreshingAccounts.isEmpty { Spinner(size: .small) }
         }
@@ -692,7 +695,7 @@ struct MainView: View {
     }
 
     private var renewalTile: some View {
-        let next = store.state.subscriptions.min { $0.nextRenewal < $1.nextRenewal }
+        let next = store.state.subscriptions.filter { $0.willRenew() }.min { $0.nextRenewal < $1.nextRenewal }
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Next renewal").font(.system(size: 13, weight: .semibold)).foregroundStyle(.secondary)
@@ -709,7 +712,7 @@ struct MainView: View {
             } else {
                 let detected = RenewalDetector.suggestions(store.state).count
                 Text(detected > 0 ? "\(detected) detected" : "Nothing scheduled").font(.system(size: 20, weight: .bold)).foregroundStyle(detected > 0 ? Color.primary : Color.secondary)
-                Button(detected > 0 ? "Review" : "Add Subscription") { if detected > 0 { destination = .subscriptions } else { editor = .subscription(nil) } }
+                Button(detected > 0 ? "Review" : "Add Subscription") { if detected > 0 { destination = .subscriptions } else { editor = .subscription(nil, false) } }
                     .buttonStyle(PillButtonStyle(kind: detected > 0 ? .primary : .secondary, compact: true))
             }
         }
@@ -776,30 +779,6 @@ struct MainView: View {
         }
     }
 
-    /// Imports confirmed payments from a CSV the user picks. Nothing is read unless chosen here.
-    private func importPayments() {
-        let panel = NSOpenPanel()
-        panel.title = "Import Payments"
-        panel.message = "Choose a CSV with date, description, amount, currency, kind, account, account_label and reference columns."
-        panel.allowedContentTypes = [.commaSeparatedText, .plainText]
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let rows = try PaymentImport.parse(try String(contentsOf: url, encoding: .utf8))
-            let summary = try store.importPayments(rows)
-            var lines = ["Imported \(summary.imported) payment\(summary.imported == 1 ? "" : "s")."]
-            if summary.duplicates > 0 { lines.append("Skipped \(summary.duplicates) already recorded.") }
-            if summary.replaced > 0 { lines.append("Replaced \(summary.replaced) Auto renewal\(summary.replaced == 1 ? "" : "s") with receipts.") }
-            let detected = RenewalDetector.suggestions(store.state).count
-            if detected > 0 { lines.append("Found \(detected) recurring subscription\(detected == 1 ? "" : "s") to review in Subscriptions.") }
-            if !summary.createdAccounts.isEmpty { lines.append("Added wallets: \(summary.createdAccounts.joined(separator: ", ")).") }
-            store.notice = lines.joined(separator: " ")
-            Task { await store.refreshRatesIfNeeded() }
-        } catch {
-            store.notice = "Nothing was imported. \(error.localizedDescription)"
-        }
-    }
-
     @ViewBuilder private func walletMenuItems(_ account: ConnectedAccount) -> some View {
         if account.mode == .live { Button("Refresh Balance") { Task { await store.refreshAccount(account.id) } } }
         if SignIn.supports(account.integrationID) { Button(SignIn.title(account.integrationID)) { signIn(account) } }
@@ -817,8 +796,8 @@ struct MainView: View {
             SectionHeading(title: "Transactions", subtitle: "Recorded") { SeeAllButton { destination = .payments } }
                 .padding(.bottom, 6)
             if items.isEmpty {
-                emptyState("No payments yet", "Record a top-up or subscription charge from a receipt, or import a CSV of past payments.", "creditcard",
-                           action: "Import CSV", perform: importPayments)
+                emptyState("No payments yet", "Record a top-up or subscription charge from a receipt, or paste/import receipts CSV.", "creditcard",
+                           action: "Import / Paste Receipts") { editor = .receiptImport }
             }
             ForEach(items) { transactionRow($0) }
         }
@@ -910,19 +889,46 @@ struct MainView: View {
 
     // MARK: Wallets
 
+    private var walletLoginOptions: [String] {
+        var seen = Set<String>()
+        var identities: [String] = []
+        for raw in store.state.accounts.compactMap(\.loginIdentity) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
+            identities.append(trimmed)
+        }
+        guard !identities.isEmpty else { return [] }
+        let hasBlank = store.state.accounts.contains { ($0.loginIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty }
+        return ["All"] + identities.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending } + (hasBlank ? ["No login set"] : [])
+    }
+
     private var wallets: some View {
-        let items = store.state.accounts.filter { matches($0.label, $0.billingScope, integrationName($0)) }
+        let loginOptions = walletLoginOptions
+        let activeLogin = loginOptions.contains(walletLoginFilter) ? walletLoginFilter : "All"
+        let items = store.state.accounts.filter { account in
+            let matchesLogin: Bool
+            if activeLogin == "All" { matchesLogin = true }
+            else if activeLogin == "No login set" { matchesLogin = (account.loginIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "").isEmpty }
+            else { matchesLogin = account.loginIdentity?.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(activeLogin) == .orderedSame }
+            return matchesLogin && matches(account.label, account.billingScope, integrationName(account), account.loginIdentity ?? "", account.loginMethod ?? "")
+        }
         let attention = store.state.accounts.filter(needsAttention).count
         return VStack(alignment: .leading, spacing: 0) {
-            pageHeader("Wallets", "Each account keeps its own label, billing owner, key and currency.",
+            pageHeader("Wallets", "Each account keeps its own label, sign-in identity, billing owner, key and currency.",
                        chip: store.state.accounts.isEmpty ? nil : attention > 0 ? Chip(text: "\(attention) need attention", tint: Palette.warning, symbol: "exclamationmark.triangle.fill") : Chip(text: "All current", tint: Palette.positive, symbol: "checkmark"))
+            if !loginOptions.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    SegmentedPills(options: loginOptions, selection: Binding(get: { activeLogin }, set: { walletLoginFilter = $0 })) { $0 }
+                }
+                .padding(.bottom, 20)
+            }
             if items.isEmpty {
                 Group {
                     if store.state.accounts.isEmpty {
-                        emptyState("No wallets yet", "Connect OpenRouter or DeepSeek for live balances, or add any provider as a manual account.", "wallet.pass",
+                        emptyState("No wallets yet", "Connect OpenRouter, DeepSeek or xAI for live balances, or add any provider as a manual account.", "wallet.pass",
                                    action: "Browse Catalogue") { destination = .catalogue }
                     } else {
-                        emptyState("No matching wallets", "Try a different search.", "magnifyingglass")
+                        emptyState("No matching wallets", "Try a different login filter or search.", "magnifyingglass")
                     }
                 }
                 .surface()
@@ -935,12 +941,16 @@ struct MainView: View {
 
     private struct TileRow { let label: String; let value: String; var tint: Color = .primary }
 
-    /// One-line facts for a wallet tile, in a fixed order: usage windows, plan, balance details, spend.
+    /// One-line facts for a wallet tile, in a fixed order: sign-in identity, usage windows, plan, balance details, spend.
     private func tileRows(_ account: ConnectedAccount) -> [TileRow] {
-        guard let snapshot = account.snapshot else {
-            return [TileRow(label: "Status", value: account.mode == .manual ? "Manual records only" : "Refresh to read", tint: .secondary)]
-        }
         var rows: [TileRow] = []
+        if let login = account.loginDisplay {
+            rows.append(TileRow(label: "Sign-in", value: login))
+        }
+        guard let snapshot = account.snapshot else {
+            rows.append(TileRow(label: "Status", value: account.mode == .manual ? "Manual records only" : "Refresh to read", tint: .secondary))
+            return rows
+        }
         if let report = snapshot.providerUsage {
             rows += report.costs.map { TileRow(label: report.costLabel, value: $0.plainText) }
             if report.costs.isEmpty { rows.append(TileRow(label: "Inventory", value: "\(snapshot.resources?.count ?? 0) resources · billing unavailable")) }
@@ -1115,9 +1125,9 @@ struct MainView: View {
                     if !unconfirmed.isEmpty || paymentFilter != "All" {
                         SegmentedPills(options: ["All", "Unconfirmed"], selection: $paymentFilter) { $0 == "All" ? "All" : "Unconfirmed \(unconfirmed.count)" }
                     }
-                    Button(action: importPayments) { Label("Import CSV", systemImage: "square.and.arrow.down") }
+                    Button { editor = .receiptImport } label: { Label("Import / Paste", systemImage: "square.and.arrow.down") }
                         .buttonStyle(PillButtonStyle(compact: true))
-                        .help("Import confirmed payments from a CSV file: date, description, amount, currency, kind, account, account_label, reference")
+                        .help("Paste an AI receipt CSV, drag & drop a file, or pick a CSV with live reconciliation preview")
                     Menu {
                         ForEach(MonthlyStatement.months(store.state), id: \.self) { month in
                             Button(month.formatted(.dateTime.month(.wide).year())) { exportStatement(month) }
@@ -1176,6 +1186,9 @@ struct MainView: View {
             } label: { Label(copiedRequest ? "Copied" : "Copy Receipt Request", systemImage: copiedRequest ? "checkmark" : "doc.on.doc") }
                 .buttonStyle(PillButtonStyle(kind: .primary, compact: true))
                 .help("Copies a prompt listing these entries and the CSV columns Unifai imports")
+            Button { editor = .receiptImport } label: { Label("Paste Receipts", systemImage: "doc.on.clipboard") }
+                .buttonStyle(PillButtonStyle(compact: true))
+                .help("Paste or drop the CSV returned by your agent to reconcile these entries")
             if paymentFilter == "All" {
                 Button("Review") { paymentFilter = "Unconfirmed" }.buttonStyle(PillButtonStyle(compact: true))
             }
@@ -1201,11 +1214,15 @@ struct MainView: View {
     }
 
     private var subscriptions: some View {
-        let items = store.state.subscriptions.filter { matches($0.name, accountName($0.accountID)) }.sorted { $0.nextRenewal < $1.nextRenewal }
+        let items = store.state.subscriptions.filter {
+            matches($0.name, accountName($0.accountID), account($0.accountID)?.loginIdentity ?? "")
+        }.sorted { $0.nextRenewal < $1.nextRenewal }
+        let active = items.filter { !$0.isPaused() }
+        let paused = items.filter { $0.isPaused() }.sorted { ($0.pausedAt ?? $0.nextRenewal) > ($1.pausedAt ?? $1.nextRenewal) }
         let monthly = SubscriptionCostSummary(schedules: store.state.subscriptions, currency: store.state.displayCurrency, rates: store.rates)
         return VStack(alignment: .leading, spacing: 0) {
-            pageHeader("Subscriptions", "Expected charges stay separate from payment history. Record each settled renewal when it happens.",
-                       chip: store.state.subscriptions.isEmpty ? nil : Chip(text: monthly.text, tint: Palette.accent, symbol: "repeat"))
+            pageHeader("Subscriptions", "Expected charges stay separate from payment history. Pause or cancel plans between months without losing past payments.",
+                       chip: store.state.subscriptions.contains(where: { $0.willRenew() }) ? Chip(text: monthly.text, tint: Palette.accent, symbol: "repeat") : nil)
             if monthly.original.count > 1 {
                 Text(monthly.original.map(\.plainText).joined(separator: " + ") + " per month. " + (monthly.missingRates ? "Missing exchange rates; amounts remain separate." : "Converted totals use current reference rates; annual plans are divided by 12."))
                     .font(.caption).foregroundStyle(.secondary).padding(.bottom, 18)
@@ -1218,12 +1235,27 @@ struct MainView: View {
                 }
                 .padding(.bottom, 24)
             }
-            if items.isEmpty && detected.isEmpty {
+            if active.isEmpty && paused.isEmpty && detected.isEmpty {
                 emptyState(store.state.subscriptions.isEmpty ? "No subscriptions yet" : "No matching subscriptions", "Add a schedule for a plan you already pay for.", "calendar",
-                           action: store.state.subscriptions.isEmpty ? "Add Subscription" : nil) { editor = .subscription(nil) }.surface()
+                           action: store.state.subscriptions.isEmpty ? "Add Subscription" : nil) { editor = .subscription(nil, false) }.surface()
             }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 18, alignment: .top)], spacing: 18) {
-                ForEach(items) { planCard($0) }
+            if !active.isEmpty {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 18, alignment: .top)], spacing: 18) {
+                    ForEach(active) { planCard($0) }
+                }
+            } else if !paused.isEmpty {
+                emptyState("No active subscriptions", "Resume a paused plan below or add a new schedule when you subscribe to a tool.", "pause.circle",
+                           action: "Add Subscription") { editor = .subscription(nil, false) }
+                    .surface()
+            }
+            if !paused.isEmpty {
+                VStack(alignment: .leading, spacing: 14) {
+                    SectionHeading(title: "Paused & cancelled", subtitle: "\(paused.count)")
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 300), spacing: 18, alignment: .top)], spacing: 18) {
+                        ForEach(paused) { pausedPlanCard($0) }
+                    }
+                }
+                .padding(.top, 28)
             }
         }
     }
@@ -1243,7 +1275,7 @@ struct MainView: View {
                 if suggestion.estimated { Chip(text: "Check price", tint: Palette.warning, symbol: "exclamationmark.triangle.fill").help("The last charge was prorated or prices changed. Confirm the full renewal price.") }
             }
             Button("Add Schedule") {
-                editor = .subscription(SubscriptionSchedule(accountID: suggestion.accountID, name: suggestion.name, price: suggestion.price, cadence: suggestion.cadence, nextRenewal: suggestion.nextRenewal))
+                editor = .subscription(SubscriptionSchedule(accountID: suggestion.accountID, name: suggestion.name, price: suggestion.price, cadence: suggestion.cadence, nextRenewal: suggestion.nextRenewal), false)
             }
             .buttonStyle(PillButtonStyle(kind: .primary, compact: true))
             Button { perform { try store.dismissSuggestion(suggestion.id) } } label: { Image(systemName: "xmark") }
@@ -1252,9 +1284,27 @@ struct MainView: View {
         .surface(padding: 16, radius: 20)
     }
 
+    @ViewBuilder private func activePlanMenuItems(_ schedule: SubscriptionSchedule) -> some View {
+        Button("Edit Schedule") { editor = .subscription(schedule, false) }
+        Button("Record Settled Payment") { editor = .payment(.init(accountID: schedule.accountID, description: schedule.name, kind: .subscription, money: schedule.price, paidAt: .now)) }
+        Divider()
+        if schedule.isCancelling() {
+            Button("Keep Active (Undo Cancel)") { perform { try store.scheduleCancellation(schedule.id, on: nil) } }
+        } else {
+            Button("Cancel After Current Period") { perform { try store.scheduleCancellation(schedule.id, on: schedule.nextRenewal) } }
+        }
+        Button("Pause Now") { perform { try store.pauseSubscription(schedule.id) } }
+        Divider()
+        Button("Remove Schedule", role: .destructive) { removal = .init(title: "Remove Schedule?", action: { try store.removeSubscription(schedule.id) }) }
+    }
+
     private func planCard(_ schedule: SubscriptionSchedule) -> some View {
         let linked = account(schedule.accountID)
+        let cancelling = schedule.isCancelling()
+        let willRenew = schedule.willRenew()
         let days = daysUntil(schedule.nextRenewal)
+        let endText = schedule.endsOn?.formatted(.dateTime.month(.abbreviated).day()) ?? ""
+        let subtitle = [accountName(schedule.accountID), linked?.loginDisplay].compactMap { $0 }.joined(separator: " · ")
         return ZStack(alignment: .topLeading) {
             MeshBackdrop(colors: Palette.brand(linked?.integrationID))
             if let id = linked?.integrationID {
@@ -1266,24 +1316,34 @@ struct MainView: View {
                 HStack(alignment: .center, spacing: 8) {
                     LogoCircle(integrationID: linked?.integrationID, size: 38, symbol: "calendar", onColor: true)
                     Spacer()
-                    GlassChip(text: relativeDays(days), dot: days < 0 ? Palette.negative : days <= 7 ? Palette.warning : Palette.lime)
-                    moreMenu("Options for \(schedule.name)", onColor: true) {
-                        Button("Edit Schedule") { editor = .subscription(schedule) }
-                        Button("Record Settled Payment") { editor = .payment(.init(accountID: schedule.accountID, description: schedule.name, kind: .subscription, money: schedule.price, paidAt: .now)) }
-                        Divider()
-                        Button("Remove Schedule", role: .destructive) { removal = .init(title: "Remove Schedule?", action: { try store.removeSubscription(schedule.id) }) }
+                    if cancelling && !willRenew {
+                        GlassChip(text: "Cancels \(endText)", dot: Palette.warning)
+                    } else {
+                        GlassChip(text: relativeDays(days), dot: days < 0 ? Palette.negative : days <= 7 ? Palette.warning : Palette.lime)
                     }
+                    moreMenu("Options for \(schedule.name)", onColor: true) { activePlanMenuItems(schedule) }
                 }
                 Spacer(minLength: 14)
                 Text(schedule.name).font(.system(size: 22, weight: .heavy)).tracking(-0.5).lineLimit(1)
                 HStack(spacing: 6) {
-                    Text(accountName(schedule.accountID)).font(.system(size: 12, weight: .medium)).opacity(0.75).lineLimit(1)
-                    if schedule.recordsAutomatically { GlassChip(text: "Auto-records", symbol: "arrow.triangle.2.circlepath") }
+                    Text(subtitle).font(.system(size: 12, weight: .medium)).opacity(0.75).lineLimit(1)
+                    if cancelling && !willRenew {
+                        GlassChip(text: "No renewal", symbol: "pause.circle")
+                    } else if cancelling {
+                        GlassChip(text: "Cancels \(endText)", dot: Palette.warning)
+                    } else if schedule.recordsAutomatically {
+                        GlassChip(text: "Auto-records", symbol: "arrow.triangle.2.circlepath")
+                    }
                 }
                 HStack(alignment: .bottom) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Next charge").font(.system(size: 11, weight: .medium)).opacity(0.7)
-                        Text(schedule.nextRenewal.formatted(.dateTime.month(.abbreviated).day().year())).font(.system(size: 15, weight: .bold))
+                        if cancelling && !willRenew, let endsOn = schedule.endsOn {
+                            Text("Ends on").font(.system(size: 11, weight: .medium)).opacity(0.7)
+                            Text(endsOn.formatted(.dateTime.month(.abbreviated).day().year())).font(.system(size: 15, weight: .bold))
+                        } else {
+                            Text("Next charge").font(.system(size: 11, weight: .medium)).opacity(0.7)
+                            Text(schedule.nextRenewal.formatted(.dateTime.month(.abbreviated).day().year())).font(.system(size: 15, weight: .bold))
+                        }
                     }
                     Spacer()
                     VStack(alignment: .trailing, spacing: 2) {
@@ -1292,7 +1352,7 @@ struct MainView: View {
                     }
                 }
                 .padding(.top, 14)
-                if days < 0 {
+                if willRenew && days < 0 {
                     Text("Date passed. Confirm the payment and update the schedule.").font(.system(size: 11, weight: .semibold))
                         .padding(.top, 10)
                 }
@@ -1300,13 +1360,48 @@ struct MainView: View {
             .padding(20)
         }
         .foregroundStyle(.white)
-        .frame(height: days < 0 ? 236 : 214)
+        .frame(height: (willRenew && days < 0) ? 236 : 214)
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(Color.white.opacity(0.14)))
         .shadow(color: Palette.brand(linked?.integrationID)[1].opacity(0.28), radius: 16, y: 8)
+        .contextMenu { activePlanMenuItems(schedule) }
+    }
+
+    private func pausedPlanCard(_ schedule: SubscriptionSchedule) -> some View {
+        let linked = account(schedule.accountID)
+        let subtitle = [accountName(schedule.accountID), linked?.loginDisplay].compactMap { $0 }.joined(separator: " · ")
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
+                LogoCircle(integrationID: linked?.integrationID, size: 36, symbol: "calendar")
+                Spacer()
+                Chip(text: schedule.pausedAt.map { "Paused \($0.formatted(.dateTime.month(.abbreviated).day()))" } ?? "Paused", tint: .secondary, symbol: "pause.fill")
+                moreMenu("Options for \(schedule.name)") {
+                    Button("Resume…") { editor = .subscription(schedule, true) }
+                    Button("Edit Schedule") { editor = .subscription(schedule, false) }
+                    Button("Record Settled Payment") { editor = .payment(.init(accountID: schedule.accountID, description: schedule.name, kind: .subscription, money: schedule.price, paidAt: .now)) }
+                    Divider()
+                    Button("Remove Schedule", role: .destructive) { removal = .init(title: "Remove Schedule?", action: { try store.removeSubscription(schedule.id) }) }
+                }
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(schedule.name).font(.system(size: 18, weight: .bold)).lineLimit(1)
+                Text(subtitle).font(.system(size: 12)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            HStack(alignment: .bottom) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(schedule.cadence.rawValue + " · not renewing").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    MoneyText(money: schedule.price, size: 18, weight: .bold).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Resume") { editor = .subscription(schedule, true) }
+                    .buttonStyle(PillButtonStyle(kind: .primary, compact: true))
+            }
+        }
+        .surface(padding: 18, radius: 22)
         .contextMenu {
-            Button("Edit Schedule") { editor = .subscription(schedule) }
-            Button("Record Settled Payment") { editor = .payment(.init(accountID: schedule.accountID, description: schedule.name, kind: .subscription, money: schedule.price, paidAt: .now)) }
+            Button("Resume…") { editor = .subscription(schedule, true) }
+            Button("Edit Schedule") { editor = .subscription(schedule, false) }
+            Button("Remove Schedule", role: .destructive) { removal = .init(title: "Remove Schedule?", action: { try store.removeSubscription(schedule.id) }) }
         }
     }
 

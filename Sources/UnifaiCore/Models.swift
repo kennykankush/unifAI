@@ -266,9 +266,23 @@ public struct ConnectedAccount: Codable, Identifiable, Hashable {
     public var lastError: String?
     /// Notify when remaining credit falls below this amount, in the balance's own currency.
     public var lowBalanceAlert: Decimal?
-    public init(id: UUID = UUID(), integrationID: String, label: String, billingScope: String = "", mode: ConnectionMode) {
+    /// Optional sign-in email, username or handle (for local reference only; never store passwords).
+    public var loginIdentity: String?
+    /// Optional sign-in provider/method (e.g. Email, Google, X, GitHub, Apple, Microsoft).
+    public var loginMethod: String?
+    public init(id: UUID = UUID(), integrationID: String, label: String, billingScope: String = "", mode: ConnectionMode,
+                loginIdentity: String? = nil, loginMethod: String? = nil) {
         self.id = id; self.integrationID = integrationID; self.label = label
         self.billingScope = billingScope; self.mode = mode; self.createdAt = .now
+        self.loginIdentity = loginIdentity; self.loginMethod = loginMethod
+    }
+    public var loginDisplay: String? {
+        let identity = loginIdentity?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let method = loginMethod?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if identity.isEmpty && method.isEmpty { return nil }
+        if method.isEmpty || method.caseInsensitiveCompare("Email") == .orderedSame { return identity.isEmpty ? nil : identity }
+        if identity.isEmpty { return method }
+        return "\(method) · \(identity)"
     }
 }
 
@@ -329,6 +343,12 @@ public enum BillingCadence: String, Codable, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
+public enum SubscriptionStatus: String, Codable, CaseIterable, Identifiable {
+    case active = "Active"
+    case paused = "Paused"
+    public var id: String { rawValue }
+}
+
 public struct SubscriptionSchedule: Codable, Identifiable, Hashable {
     public var id: UUID
     public var accountID: UUID?
@@ -340,11 +360,39 @@ public struct SubscriptionSchedule: Codable, Identifiable, Hashable {
     public var autoRecord: Bool?
     /// Renewals dated before this are never recorded automatically, so no history is invented.
     public var createdAt: Date?
+    /// Active or paused. Nil (older schedules) means active.
+    public var status: SubscriptionStatus?
+    /// Optional cancellation date: no renewal is recorded on or after this day, and the schedule
+    /// transitions to paused once this day arrives.
+    public var endsOn: Date?
+    /// When this schedule was paused or cancelled.
+    public var pausedAt: Date?
+    /// When a paused schedule was last resumed; prevents auto-recording skipped periods.
+    public var resumedAt: Date?
     public var recordsAutomatically: Bool { autoRecord != false }
     public init(id: UUID = UUID(), accountID: UUID? = nil, name: String, price: Money, cadence: BillingCadence, nextRenewal: Date,
-                autoRecord: Bool = true, createdAt: Date = .now) {
+                autoRecord: Bool = true, createdAt: Date = .now, status: SubscriptionStatus? = nil, endsOn: Date? = nil,
+                pausedAt: Date? = nil, resumedAt: Date? = nil) {
         self.id = id; self.accountID = accountID; self.name = name; self.price = price
         self.cadence = cadence; self.nextRenewal = nextRenewal; self.autoRecord = autoRecord; self.createdAt = createdAt
+        self.status = status; self.endsOn = endsOn; self.pausedAt = pausedAt; self.resumedAt = resumedAt
+    }
+    public func effectiveStatus(at now: Date = .now) -> SubscriptionStatus {
+        if status == .paused { return .paused }
+        if let endsOn, Calendar.current.startOfDay(for: now) >= Calendar.current.startOfDay(for: endsOn) { return .paused }
+        return .active
+    }
+    public func isPaused(at now: Date = .now) -> Bool { effectiveStatus(at: now) == .paused }
+    public func isCancelling(at now: Date = .now) -> Bool {
+        status != .paused && endsOn != nil && Calendar.current.startOfDay(for: now) < Calendar.current.startOfDay(for: endsOn!)
+    }
+    public func isStoppedByEndDate(_ date: Date) -> Bool {
+        guard let endsOn else { return false }
+        return Calendar.current.startOfDay(for: date) >= Calendar.current.startOfDay(for: endsOn)
+    }
+    /// True when this schedule still has an upcoming charge before any cancellation date.
+    public func willRenew(at now: Date = .now) -> Bool {
+        !isPaused(at: now) && !isStoppedByEndDate(nextRenewal)
     }
     public func advanced(from date: Date) -> Date {
         Calendar.current.date(byAdding: cadence == .monthly ? .month : .year, value: 1, to: date) ?? date.addingTimeInterval(cadence == .monthly ? 30 * 86400 : 365 * 86400)

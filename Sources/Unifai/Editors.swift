@@ -27,18 +27,33 @@ struct AccountEditor: View {
     @State private var label: String
     @State private var owner: String
     @State private var mode: ConnectionMode
+    @State private var loginIdentity: String
+    @State private var loginMethod: String
     @State private var credential = ""
     @State private var vercelTeamID = ""
     @State private var error: String?
     @State private var signingIn = false
     @State private var signInStatus: String?
     @State private var alertBelow = ""
+    private static let loginMethods = ["Email", "Google", "X", "GitHub", "Apple", "Microsoft"]
     init(integration: Integration, account: ConnectedAccount?) {
         self.integration = integration; self.account = account
         _label = State(initialValue: account?.label ?? "")
         _owner = State(initialValue: account?.billingScope ?? "")
         _mode = State(initialValue: account?.mode ?? (integration.status == .ready ? .live : .manual))
+        _loginIdentity = State(initialValue: account?.loginIdentity ?? "")
+        _loginMethod = State(initialValue: account?.loginMethod ?? "")
         _alertBelow = State(initialValue: account?.lowBalanceAlert.map { "\($0)" } ?? "")
+    }
+    private var savedIdentities: [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for raw in store.state.accounts.compactMap(\.loginIdentity) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
+            result.append(trimmed)
+        }
+        return result.sorted()
     }
     var body: some View {
         EditorFrame(title: account == nil ? "Add \(integration.name)" : "Edit \(integration.name)", saveLabel: account == nil ? "Add Account" : "Save Account", error: error, save: save) {
@@ -51,6 +66,25 @@ struct AccountEditor: View {
                     }
                 } else { LabeledContent("Billing Owner", value: owner.isEmpty ? "Unspecified" : owner) }
             } footer: { Text("Connect each billing owner once. Two keys for the same owner share one balance.") }
+            Section {
+                Picker("Sign-in Method", selection: $loginMethod) {
+                    Text("Not specified").tag("")
+                    ForEach(Self.loginMethods, id: \.self) { Text($0).tag($0) }
+                    if !loginMethod.isEmpty && !Self.loginMethods.contains(loginMethod) { Text(loginMethod).tag(loginMethod) }
+                }
+                TextField("Sign-in Email or Handle", text: $loginIdentity, prompt: Text("you@gmail.com or @handle"))
+                if !savedIdentities.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            Text("Reuse:").font(.caption).foregroundStyle(.secondary)
+                            ForEach(savedIdentities.prefix(6), id: \.self) { saved in
+                                Button(saved) { loginIdentity = saved }
+                                    .buttonStyle(.bordered).controlSize(.mini)
+                            }
+                        }
+                    }
+                }
+            } footer: { Text("Optional. Tracks which email, handle or login owns this account so you can filter wallets by identity. Stored locally on this Mac — never enter a password.") }
             if mode == .live && !integration.needsCredential {
                 Section {
                     Label(localToolTitle, systemImage: "terminal")
@@ -120,6 +154,12 @@ struct AccountEditor: View {
         case "vercel": return "Find Team ID under Vercel team Settings > General. Create an access token at vercel.com/account/tokens scoped to that team. Unifai reads its plan and projects and sends a read-only billing query. To replace a token, enter both fields; leave both blank to keep it."
         case "vercel-ai-gateway": return "Create an API key in the Vercel dashboard > AI Gateway > API Keys. Unifai only sends GET /v1/credits."
         case "elevenlabs": return "Create an API key at elevenlabs.io > Developers > API Keys; it needs User read access. Unifai only sends GET /v1/user/subscription."
+        case "xai": return "Find your Team ID in console.x.ai > Settings (or the console URL) and create a Management API key under Settings > Management Keys with billing read access. Unifai only sends GET /v1/billing/teams/{team_id}/prepaid/balance. To replace a key, enter both fields; leave both blank to keep it."
+        case "x-api": return "Create an App-only Bearer Token in console.x.com. Unifai only sends GET /2/usage/credits to read your developer credit balance."
+        case "fal": return "Create an API key at fal.ai/dashboard/keys with BILLING, READONLY or FULL permissions. Unifai only sends GET /v1/account/billing?expand=credits."
+        case "fireworks": return "Enter your Fireworks Account ID and API key from fireworks.ai. Unifai only sends GET /v1/accounts/{account_id}/billing/summary. To replace a key, enter both fields; leave both blank to keep it."
+        case "stability": return "Create an API key at platform.stability.ai. Unifai only sends GET /v1/user/balance."
+        case "cursor": return "Enter a Cursor Team/Enterprise Admin API key from Cursor Dashboard > Settings > Admin API. Unifai only sends POST /teams/spend and discards member identities. For personal Cursor Pro plans, switch Connection to Manual Records."
         default: return "Unifai only sends GET /user/balance with the key you enter."
         }
     }
@@ -128,6 +168,8 @@ struct AccountEditor: View {
         case "cloudflare": return "Cloudflare Account ID"
         case "supabase": return "Supabase organization slug"
         case "github-org-billing": return "GitHub organization"
+        case "xai": return "xAI Team ID"
+        case "fireworks": return "Fireworks Account ID"
         default: return "GitHub username"
         }
     }
@@ -140,7 +182,8 @@ struct AccountEditor: View {
                 savedCredential = try ScopedToken.encode(scope: vercelTeamID, token: credential, integration: integration.id)
             } else { savedCredential = credential }
             if let account {
-                try store.updateAccount(account.id, label: label, credential: savedCredential)
+                try store.updateAccount(account.id, label: label, credential: savedCredential,
+                                        loginIdentity: .some(loginIdentity), loginMethod: .some(loginMethod))
                 let threshold = alertBelow.trimmingCharacters(in: .whitespaces)
                 if threshold.isEmpty { try store.setLowBalanceAlert(account.id, below: nil) }
                 else {
@@ -148,7 +191,10 @@ struct AccountEditor: View {
                     try store.setLowBalanceAlert(account.id, below: value)
                 }
             }
-            else { try store.addAccount(integrationID: integration.id, label: label, billingScope: owner, mode: mode, credential: savedCredential) }
+            else {
+                try store.addAccount(integrationID: integration.id, label: label, billingScope: owner, mode: mode,
+                                     credential: savedCredential, loginIdentity: loginIdentity, loginMethod: loginMethod)
+            }
             credential = ""; dismiss()
         } catch { self.error = error.localizedDescription }
     }
@@ -214,6 +260,7 @@ struct SubscriptionEditor: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     let schedule: SubscriptionSchedule?
+    let resuming: Bool
     @State private var account: UUID?
     @State private var name: String
     @State private var amount: String
@@ -221,39 +268,97 @@ struct SubscriptionEditor: View {
     @State private var cadence: BillingCadence
     @State private var renewal: Date
     @State private var autoRecord: Bool
+    @State private var status: SubscriptionStatus
+    @State private var hasEndDate: Bool
+    @State private var endsOn: Date
+    @State private var recordInitialPayment = false
+    @State private var initialReference = ""
     @State private var error: String?
-    init(schedule: SubscriptionSchedule?) {
+    init(schedule: SubscriptionSchedule?, resuming: Bool = false) {
         self.schedule = schedule
+        self.resuming = resuming
+        let startStatus: SubscriptionStatus = resuming ? .active : (schedule?.effectiveStatus() ?? .active)
+        let defaultRenewal: Date = {
+            guard let schedule else { return .now }
+            if resuming && schedule.nextRenewal < Calendar.current.startOfDay(for: .now) {
+                return schedule.advanced(from: .now)
+            }
+            return schedule.nextRenewal
+        }()
         _account = State(initialValue: schedule?.accountID)
         _name = State(initialValue: schedule?.name ?? "")
         _amount = State(initialValue: schedule?.price.amount.description ?? "")
         _currency = State(initialValue: schedule?.price.currency ?? "USD")
         _cadence = State(initialValue: schedule?.cadence ?? .monthly)
-        _renewal = State(initialValue: schedule?.nextRenewal ?? .now)
+        _renewal = State(initialValue: defaultRenewal)
         _autoRecord = State(initialValue: schedule?.recordsAutomatically ?? true)
+        _status = State(initialValue: startStatus)
+        _hasEndDate = State(initialValue: resuming ? false : (startStatus == .active && schedule?.endsOn != nil))
+        _endsOn = State(initialValue: schedule?.endsOn ?? defaultRenewal)
     }
     var body: some View {
-        EditorFrame(title: "Subscription Schedule", saveLabel: "Save Schedule", error: error, save: save) {
+        EditorFrame(title: resuming ? "Resume Subscription" : "Subscription Schedule", saveLabel: resuming ? "Resume Schedule" : "Save Schedule", error: error, save: save) {
             Section {
                 TextField("Subscription Name", text: $name, prompt: Text("Plan name"))
                 AccountPicker(selection: $account)
                 TextField("Expected Amount", text: $amount, prompt: Text("20.00"))
                 TextField("Currency", text: $currency, prompt: Text("USD"))
                 Picker("Cadence", selection: $cadence) { ForEach(BillingCadence.allCases) { Text($0.rawValue).tag($0) } }
-                DatePicker("Next Expected Renewal", selection: $renewal, displayedComponents: .date)
-                Toggle("Record each renewal automatically when it's due", isOn: $autoRecord)
-            } footer: { Text(autoRecord
-                ? "On the renewal date Unifai adds the charge to Payments, marked Auto, and moves this schedule forward. Importing the real receipt replaces the Auto entry. Dates before today are never back-filled."
-                : "This only tracks the expected charge. Record each completed renewal yourself and update its next date.") }
+                Picker("Status", selection: $status) { ForEach(SubscriptionStatus.allCases) { Text($0.rawValue).tag($0) } }
+            }
+            if status == .active {
+                Section {
+                    DatePicker("Next Expected Renewal", selection: $renewal, displayedComponents: .date)
+                    Toggle("Record each renewal automatically when it's due", isOn: $autoRecord)
+                    Toggle("Cancel on a specific date", isOn: $hasEndDate)
+                        .onChange(of: hasEndDate) { _, on in if on && schedule?.endsOn == nil { endsOn = renewal } }
+                    if hasEndDate {
+                        DatePicker("Cancels On", selection: $endsOn, displayedComponents: .date)
+                    }
+                    if schedule == nil || resuming {
+                        Toggle("Also record today's payment as confirmed", isOn: $recordInitialPayment)
+                            .onChange(of: recordInitialPayment) { _, on in
+                                if on && Calendar.current.isDateInToday(renewal) {
+                                    renewal = Calendar.current.date(byAdding: cadence == .monthly ? .month : .year, value: 1, to: .now) ?? renewal
+                                }
+                            }
+                        if recordInitialPayment {
+                            TextField("Receipt Reference (optional)", text: $initialReference, prompt: Text("Invoice or receipt ID"))
+                        }
+                    }
+                } footer: { Text(hasEndDate
+                    ? "No renewal is recorded on or after the cancellation date, and this schedule pauses automatically when that day arrives. Past payment history is always kept."
+                    : autoRecord
+                    ? "On the renewal date Unifai adds the charge to Payments, marked Auto, and moves this schedule forward. Importing the real receipt replaces the Auto entry. Dates before today are never back-filled."
+                    : "This only tracks the expected charge. Record each completed renewal yourself and update its next date.") }
+            } else {
+                Section {
+                    EmptyView()
+                } footer: { Text("Paused schedules stop auto-recording, renewal reminders and expected monthly totals. Past payment history stays intact and you can resume in one click in a later month.") }
+            }
         }
     }
     private func save() {
         do {
             guard let value = Money.parseAmount(amount) else { throw ValidationError.message("Enter an expected amount such as 20.00.") }
             let existing = schedule.flatMap { schedule in store.state.subscriptions.first { $0.id == schedule.id } }
-            try store.saveSubscription(.init(id: schedule?.id ?? UUID(), accountID: account, name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                                             price: Money(value, currency.trimmingCharacters(in: .whitespacesAndNewlines)), cadence: cadence, nextRenewal: renewal,
-                                             autoRecord: autoRecord, createdAt: existing?.createdAt ?? .now))
+            let wasPaused = existing?.isPaused() == true
+            let finalEnd: Date? = status == .active && hasEndDate ? endsOn : nil
+            let finalPausedAt: Date? = status == .paused ? (existing?.pausedAt ?? .now) : nil
+            let finalResumedAt: Date? = (status == .active && (resuming || wasPaused)) ? .now : existing?.resumedAt
+            let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let money = Money(value, currency.trimmingCharacters(in: .whitespacesAndNewlines))
+            let updated = SubscriptionSchedule(id: schedule?.id ?? UUID(), accountID: account, name: cleanName,
+                                               price: money, cadence: cadence, nextRenewal: renewal,
+                                               autoRecord: autoRecord, createdAt: existing?.createdAt ?? .now,
+                                               status: status, endsOn: finalEnd, pausedAt: finalPausedAt, resumedAt: finalResumedAt)
+            if (schedule == nil || resuming) && status == .active && recordInitialPayment {
+                let payment = PaymentRecord(accountID: account, description: cleanName, kind: .subscription, money: money,
+                                            paidAt: .now, reference: initialReference.trimmingCharacters(in: .whitespacesAndNewlines))
+                try store.saveSubscriptionWithPayment(updated, payment: payment)
+            } else {
+                try store.saveSubscription(updated)
+            }
             _ = store.recordDueRenewals()
             dismiss()
         } catch { self.error = error.localizedDescription }

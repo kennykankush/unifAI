@@ -135,12 +135,13 @@ import UnifaiCore
 
     /// Renewal reminders the day before at 9:00, and limit-reset notices at the reset time.
     private func scheduleUpcoming(_ state: PersistentState) {
-        let ids = state.subscriptions.map { "renewal-\($0.id)" } + state.accounts.flatMap { account in (account.snapshot?.allowances ?? []).map { "reset-\(account.id)-\($0.name)" } }
+        let activePlans = state.subscriptions.filter { $0.willRenew() }
+        let ids = activePlans.map { "renewal-\($0.id)" } + state.accounts.flatMap { account in (account.snapshot?.allowances ?? []).map { "reset-\(account.id)-\($0.name)" } }
         center.getPendingNotificationRequests { pending in
             let stale = pending.map(\.identifier).filter { ($0.hasPrefix("renewal-") || $0.hasPrefix("reset-")) && !ids.contains($0) }
             Task { @MainActor in self.center.removePendingNotificationRequests(withIdentifiers: stale) }
         }
-        for plan in state.subscriptions {
+        for plan in activePlans {
             guard let dayBefore = Calendar.current.date(byAdding: .day, value: -1, to: plan.nextRenewal),
                   let fireAt = Calendar.current.date(bySettingHour: 9, minute: 0, second: 0, of: dayBefore), fireAt > .now else { continue }
             schedule(id: "renewal-\(plan.id)", at: fireAt, title: "\(plan.name) renews tomorrow",

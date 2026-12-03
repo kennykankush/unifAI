@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 import UnifaiCore
 
 struct MonthlyReviewView: View {
@@ -8,17 +10,28 @@ struct MonthlyReviewView: View {
     @State private var editingBudget = false
     @State private var budgetAmount = ""
     @State private var budgetCurrency = "USD"
+    @State private var editingPayment: PaymentRecord?
+    @State private var showingImport = false
+    @State private var copiedPrompt = false
     @State private var error: String?
     init(month: Date) { _month = State(initialValue: Calendar.current.dateInterval(of: .month, for: month)!.start) }
     private var review: MonthlyReview { MonthlyReview(state: store.state, month: month, rates: store.rates) }
+    private var unconfirmedRecords: [PaymentRecord] {
+        let interval = review.month
+        return store.state.payments
+            .filter { $0.autoRecorded && $0.paidAt >= interval.start && $0.paidAt < interval.end }
+            .sorted { $0.paidAt < $1.paidAt }
+    }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             HStack {
                 Text(review.title).font(.system(size: 26, weight: .bold))
                 Spacer()
+                Button(action: exportStatement) { Label("Export PDF & CSV", systemImage: "doc.text") }
+                    .buttonStyle(PillButtonStyle(compact: true))
                 Picker("Month", selection: $month) {
                     ForEach(Array(Set(MonthlyReview.availableMonths(store.state) + [month])).sorted(by: >), id: \.self) { date in Text(date.formatted(.dateTime.month(.wide).year())).tag(date) }
-                }.frame(width: 210)
+                }.frame(width: 200)
                 Button("Done") { dismiss() }.keyboardShortcut(.cancelAction)
             }
             ScrollView {
@@ -59,27 +72,76 @@ struct MonthlyReviewView: View {
                             }
                         }
                     }.surface(padding: 20, radius: 22)
-                    if review.unconfirmedCount > 0 {
-                        VStack(alignment: .leading, spacing: 10) {
-                            SectionHeading(title: "Needs confirmation", subtitle: "\(review.unconfirmedCount) record\(review.unconfirmedCount == 1 ? "" : "s")")
-                            ForEach(review.breakdown.entries.filter { $0.status != .confirmed }.prefix(10)) { row in
-                                HStack { Text(row.description).font(.callout); Spacer(); Text(row.original.plainText).font(.callout.monospacedDigit()) }
+                    if !review.byLogin.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            SectionHeading(title: "By sign-in account", subtitle: "Grouped by wallet login")
+                            ForEach(review.byLogin) { row in
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(row.name).font(.system(size: 13, weight: .medium)); Spacer(minLength: 18)
+                                    Text(review.breakdown.complete ? row.amount.plainText : "Mixed currencies").font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                                }
                             }
-                            Text("Use Payments → Unconfirmed to match receipts or correct these records.").font(.caption).foregroundStyle(.secondary)
                         }.surface(padding: 20, radius: 22)
                     }
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 8) {
+                            SectionHeading(title: "Reconcile receipts", subtitle: unconfirmedRecords.isEmpty ? "All confirmed" : "\(unconfirmedRecords.count) needing confirmation")
+                            Spacer()
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(store.state.monthReceiptRequest(for: month), forType: .string)
+                                copiedPrompt = true
+                                Task { try? await Task.sleep(for: .seconds(2)); copiedPrompt = false }
+                            } label: { Label(copiedPrompt ? "Prompt Copied" : "Copy Receipt Request", systemImage: copiedPrompt ? "checkmark" : "doc.on.doc") }
+                                .buttonStyle(PillButtonStyle(compact: true))
+                            Button { showingImport = true } label: { Label("Paste / Import CSV", systemImage: "square.and.arrow.down") }
+                                .buttonStyle(PillButtonStyle(kind: .primary, compact: true))
+                            if unconfirmedRecords.count > 1 {
+                                Button("Confirm All (\(unconfirmedRecords.count))") {
+                                    do { try store.confirmPayments(Set(unconfirmedRecords.map(\.id))) }
+                                    catch { self.error = error.localizedDescription }
+                                }.buttonStyle(PillButtonStyle(compact: true))
+                            }
+                        }
+                        if unconfirmedRecords.isEmpty {
+                            Text("Every recorded payment in \(month.formatted(.dateTime.month(.wide))) is confirmed. Copy the receipt request above to double-check for any unlogged charges.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            ForEach(unconfirmedRecords) { record in
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(record.description).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                                        Text("\(record.paidAt.formatted(date: .abbreviated, time: .omitted)) · \(record.estimated == true ? "Estimate" : "Auto renewal")")
+                                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Text(record.money.plainText).font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                                    Button {
+                                        do { try store.confirmPayment(record.id) }
+                                        catch { self.error = error.localizedDescription }
+                                    } label: { Image(systemName: "checkmark") }
+                                        .buttonStyle(IconButtonStyle()).help("Confirm payment")
+                                    Button { editingPayment = record } label: { Image(systemName: "pencil") }
+                                        .buttonStyle(IconButtonStyle()).help("Edit payment")
+                                }
+                                .padding(.vertical, 4)
+                            }
+                        }
+                    }.surface(padding: 20, radius: 22)
                     if review.hasConversion { Text("Converted amounts use reference rates for each payment's date. Your bank's exchange rate may differ.").font(.caption).foregroundStyle(.secondary) }
                     if let error { InlineNotice(text: error) }
                 }
             }
             HStack {
-                Text("Your payment history remains editable; this review updates when you reconcile a receipt.").font(.caption).foregroundStyle(.secondary)
+                Text("Your payment history remains editable; this review updates live as you confirm or import receipts.").font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button((store.state.reviewedMonths ?? []).contains(review.key) ? "Reviewed" : "Mark reviewed") {
                     do { try store.markMonthReviewed(month) } catch { self.error = error.localizedDescription }
                 }.buttonStyle(PillButtonStyle(kind: .primary)).disabled((store.state.reviewedMonths ?? []).contains(review.key))
             }
-        }.padding(24).frame(width: 840, height: 740).background(Palette.canvas)
+        }.padding(24).frame(width: 860, height: 760).background(Palette.canvas)
+        .sheet(item: $editingPayment) { PaymentEditor(record: $0) }
+        .sheet(isPresented: $showingImport) { ReceiptImportSheet() }
         .sheet(isPresented: $editingBudget) {
             EditorFrame(title: "Budget for \(month.formatted(.dateTime.month(.wide).year()))", saveLabel: "Save Budget", error: error, save: {
                 do {
@@ -95,6 +157,22 @@ struct MonthlyReviewView: View {
                 Text("This is the budget you intended for this month. Leave the amount blank to record that no budget was set. It does not change today's budget or any payment.").font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+    private func exportStatement() {
+        let statement = MonthlyStatement(state: store.state, month: month, rates: store.rates)
+        let panel = NSSavePanel()
+        panel.title = "Save Statement"
+        panel.message = "Saves a PDF statement for \(statement.title), with a CSV of the same rows beside it."
+        panel.nameFieldStringValue = statement.fileName + ".pdf"
+        panel.allowedContentTypes = [.pdf]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try StatementPDF.render(statement).write(to: url, options: .atomic)
+            let csv = url.deletingPathExtension().appendingPathExtension("csv")
+            try statement.csv.write(to: csv, atomically: true, encoding: .utf8)
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } catch { self.error = "The statement was not saved. \(error.localizedDescription)" }
     }
     private func amounts(_ entries: [SpendingBreakdown.Entry]) -> String {
         guard !entries.isEmpty else { return Money(0, review.breakdown.currency).plainText }

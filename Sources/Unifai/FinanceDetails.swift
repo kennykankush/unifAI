@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import UniformTypeIdentifiers
 import UnifaiCore
 
 struct SpendingBreakdownView: View {
@@ -156,5 +157,214 @@ struct BackupsView: View {
     private func reload() {
         do { copies = try store.repository.backups() }
         catch { self.error = error.localizedDescription }
+    }
+}
+
+/// Seamless accountant intake: paste an AI reply (even wrapped in Markdown fences), drop a CSV
+/// file, or pick from Finder, inspect a live dry-run reconciliation preview, and commit atomically.
+struct ReceiptImportSheet: View {
+    @EnvironmentObject private var store: AppStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var csvText = ""
+    @State private var isDropTargeted = false
+    @State private var commitError: String?
+
+    private var evaluation: (plan: PaymentImport.Plan?, error: String?) {
+        let trimmed = csvText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (nil, nil) }
+        do {
+            let rows = try PaymentImport.parse(trimmed)
+            let plan = try store.previewImport(rows)
+            return (plan, nil)
+        } catch {
+            return (nil, error.localizedDescription)
+        }
+    }
+
+    var body: some View {
+        let check = evaluation
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Import & reconcile receipts").font(.system(size: 22, weight: .bold))
+                    Text("Paste CSV straight from an AI agent reply (Markdown fences stripped automatically), drop a file, or browse Finder.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                Button("Close") { dismiss() }.keyboardShortcut(.cancelAction).buttonStyle(PillButtonStyle(compact: true))
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    if let pasted = NSPasteboard.general.string(forType: .string) {
+                        csvText = pasted; commitError = nil
+                    }
+                } label: { Label("Paste from Clipboard", systemImage: "doc.on.clipboard") }
+                    .buttonStyle(PillButtonStyle(kind: .primary, compact: true))
+                Button(action: pickFile) { Label("Choose CSV File…", systemImage: "folder") }
+                    .buttonStyle(PillButtonStyle(compact: true))
+                if !csvText.isEmpty {
+                    Button("Clear") { csvText = ""; commitError = nil }
+                        .buttonStyle(PillButtonStyle(compact: true))
+                }
+                Spacer()
+                Text("date, description, amount, currency, kind, account, account_label, reference")
+                    .font(.system(size: 10, design: .monospaced)).foregroundStyle(.tertiary).lineLimit(1)
+            }
+
+            ZStack(alignment: .topLeading) {
+                TextEditor(text: $csvText)
+                    .font(.system(size: 12, design: .monospaced))
+                    .scrollContentBackground(.hidden)
+                    .padding(10)
+                    .frame(height: 150)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Palette.surface))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(isDropTargeted ? Palette.lime : Palette.border, lineWidth: isDropTargeted ? 2 : 1))
+                if csvText.isEmpty {
+                    Text("Paste receipts CSV here, or drag & drop a .csv file…\n\nExample:\ndate,description,amount,currency,kind,account,account_label,reference\n2026-12-04,Google AI Ultra,139.99,SGD,subscription,gemini-consumer,Personal,G-101")
+                        .font(.system(size: 12, design: .monospaced)).foregroundStyle(.tertiary)
+                        .padding(16).allowsHitTesting(false)
+                }
+            }
+            .onDrop(of: [.fileURL, .commaSeparatedText, .plainText], isTargeted: $isDropTargeted) { providers in
+                handleDrop(providers)
+            }
+
+            if let err = commitError ?? check.error {
+                InlineNotice(text: err)
+            }
+
+            if let plan = check.plan {
+                previewSection(plan)
+            } else if check.error == nil {
+                Text("Preview appears automatically as soon as valid CSV rows are pasted or dropped. Nothing is saved until you click Import.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                Spacer(minLength: 0)
+            }
+
+            HStack {
+                if let plan = check.plan {
+                    Text(plan.summary.imported == 0
+                         ? "All rows are already recorded — nothing new to import."
+                         : "Ready: \(plan.summary.imported) to save (\(plan.summary.replaced) reconcile Auto/Estimate, \(plan.summary.imported - plan.summary.replaced) new), \(plan.summary.duplicates) skipped.")
+                        .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Import & Reconcile") { commit() }
+                    .buttonStyle(PillButtonStyle(kind: .lime))
+                    .disabled(check.plan == nil || check.plan?.summary.imported == 0)
+            }
+        }
+        .padding(24).frame(width: 780, height: 620).background(Palette.canvas).background(SheetChrome())
+    }
+
+    private func previewSection(_ plan: PaymentImport.Plan) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("Reconciliation preview").font(.system(size: 14, weight: .bold))
+                Spacer()
+                if plan.summary.replaced > 0 {
+                    Chip(text: "\(plan.summary.replaced) reconcile", tint: Palette.positive, symbol: "checkmark.seal.fill")
+                }
+                let added = plan.summary.imported - plan.summary.replaced
+                if added > 0 {
+                    Chip(text: "\(added) new", tint: Palette.accentInk, symbol: "plus")
+                }
+                if plan.summary.duplicates > 0 {
+                    Chip(text: "\(plan.summary.duplicates) duplicate", tint: .secondary, symbol: "equal")
+                }
+                if !plan.summary.createdAccounts.isEmpty {
+                    Chip(text: "+\(plan.summary.createdAccounts.count) wallet\(plan.summary.createdAccounts.count == 1 ? "" : "s")", tint: Palette.warning, symbol: "wallet.pass")
+                }
+            }
+            ScrollView {
+                LazyVStack(spacing: 8) {
+                    ForEach(plan.items) { item in
+                        HStack(alignment: .top, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(item.row.description).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                                    if item.createsWallet {
+                                        Chip(text: "New wallet", tint: Palette.warning)
+                                    }
+                                }
+                                Text("\(item.row.paidAt.formatted(date: .abbreviated, time: .omitted)) · \(item.walletName) · \(item.row.kind.rawValue)\(item.row.reference.isEmpty ? "" : " · #\(item.row.reference)")")
+                                    .font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                                if case .reconcile(let prevDesc, let prevMoney) = item.action {
+                                    Text("Replaces Auto/Estimate: \(prevDesc) (\(prevMoney.plainText))")
+                                        .font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.positive)
+                                }
+                            }
+                            Spacer(minLength: 8)
+                            VStack(alignment: .trailing, spacing: 4) {
+                                MoneyText(money: item.row.money, size: 13, weight: .semibold, prefix: item.row.kind == .refund ? "+" : "−")
+                                switch item.action {
+                                case .add: Chip(text: "New", tint: Palette.accentInk)
+                                case .reconcile: Chip(text: "Reconciles", tint: Palette.positive)
+                                case .duplicate: Chip(text: "Skipped", tint: .secondary)
+                                }
+                            }
+                        }
+                        .padding(12)
+                        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.surface))
+                        .opacity(item.action == .duplicate ? 0.6 : 1)
+                    }
+                }
+            }
+        }
+    }
+
+    private func pickFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Receipts CSV"
+        panel.allowedContentTypes = [.commaSeparatedText, .plainText]
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { csvText = try String(contentsOf: url, encoding: .utf8); commitError = nil }
+        catch { commitError = "Could not read file: \(error.localizedDescription)" }
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first else { return false }
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                guard let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil),
+                      let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+                DispatchQueue.main.async { csvText = text; commitError = nil }
+            }
+            return true
+        }
+        if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier) {
+            provider.loadItem(forTypeIdentifier: UTType.plainText.identifier, options: nil) { item, _ in
+                if let text = item as? String {
+                    DispatchQueue.main.async { csvText = text; commitError = nil }
+                } else if let data = item as? Data, let text = String(data: data, encoding: .utf8) {
+                    DispatchQueue.main.async { csvText = text; commitError = nil }
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    private func commit() {
+        do {
+            let rows = try PaymentImport.parse(csvText)
+            let summary = try store.importPayments(rows)
+            var lines = ["Imported \(summary.imported) payment\(summary.imported == 1 ? "" : "s")."]
+            if summary.replaced > 0 { lines.append("Reconciled \(summary.replaced) Auto/Estimate entr\(summary.replaced == 1 ? "y" : "ies").") }
+            if summary.duplicates > 0 { lines.append("Skipped \(summary.duplicates) duplicate\(summary.duplicates == 1 ? "" : "s").") }
+            let detected = RenewalDetector.suggestions(store.state).count
+            if detected > 0 { lines.append("Found \(detected) recurring subscription\(detected == 1 ? "" : "s") in Subscriptions.") }
+            if !summary.createdAccounts.isEmpty { lines.append("Added wallets: \(summary.createdAccounts.joined(separator: ", ")).") }
+            store.notice = lines.joined(separator: " ")
+            Task { await store.refreshRatesIfNeeded() }
+            dismiss()
+        } catch {
+            commitError = error.localizedDescription
+        }
     }
 }

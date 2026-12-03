@@ -1,5 +1,9 @@
 # First local milestone
 
+## December 4: accountant pipeline, rotating subscriptions, login tracking and 6 live connectors
+
+Release 0.9.17 adds first-class subscription pause, cancel-after-current-period / cancel-on-date, and one-click resume without back-filling paused cycles; wallet sign-in email/handle and SSO method tracking with login filter pills and monthly spend-by-login grouping; a zero-file Paste/Drop Receipt Import workbench with Markdown fence extraction and dry-run reconciliation preview; an interactive Monthly Review close cockpit (inline confirm, batch confirm, month receipt prompt, paste/import, PDF+CSV export); one-shot subscribe + record today's payment; dedicated Grok / SuperGrok & Grok Bot and Google AI (Gemini Pro / Ultra) entries; and six live read-only connectors (`xai`, `x-api`, `fal`, `stability`, `fireworks`, `cursor` Team Admin API) plus Kimi/fal top-up detection. Full suite passed 182 tests (10 opt-in skipped), all 13 MCP tools passed the stdio smoke check, and release bundle signing passed strict verification.
+
 ## November 2: bounded Timeline and monthly review
 
 The local development build adds 25-item Timeline pages, moves MCP activity into Connectors, fixes the multi-currency expected-subscription header, and adds monthly spending reviews with per-month budget records and review reminders. The full suite passed 163 tests with 10 skipped; native fixture checks verified navigation, currency inclusion, pagination, review comparisons and marking a month reviewed. [Evidence and notification limits](evidence/finance-navigation-2026-11-02.md) distinguish scheduling tests from unverified OS delivery. Prepared for release 0.9.16. Real financial records were not modified during verification.

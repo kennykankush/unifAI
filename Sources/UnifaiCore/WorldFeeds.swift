@@ -296,6 +296,14 @@ public enum ReleaseRelevance {
         "openrouter": ["openrouter"],
         "deepseek": ["deepseek"],
         "azure-subscription": ["azure"],
+        "xai": ["grok", "xai", "x.ai"],
+        "grok-subscription": ["grok", "xai", "x.ai"],
+        "gemini-consumer": ["gemini", "antigravity", "google ai"],
+        "gemini-cli": ["gemini", "antigravity"],
+        "gemini-api": ["gemini", "ai studio"],
+        "fal": ["fal"],
+        "fireworks": ["fireworks"],
+        "cursor": ["cursor"],
     ]
 
     /// Wallet names this release touches: it ships from a repository followed for a wallet, or mentions what you pay for.
@@ -364,6 +372,9 @@ public enum NewModels {
     static let walletAuthors: [String: [String]] = [
         "codex": ["openai"], "openai-api": ["openai"], "claude-subscription": ["anthropic"], "claude-api": ["anthropic"],
         "deepseek": ["deepseek"], "kimi": ["moonshotai"], "openrouter": [],
+        "xai": ["x-ai"], "grok-subscription": ["x-ai"],
+        "gemini-consumer": ["google"], "gemini-cli": ["google"], "gemini-api": ["google"], "vertex": ["google"],
+        "fireworks": ["fireworks"], "stability": ["stabilityai"],
     ]
 
     struct Listing: Decodable {
