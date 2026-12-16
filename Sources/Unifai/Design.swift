@@ -750,7 +750,7 @@ enum SpendSeries {
     struct Month: Identifiable { let month: Date; let integrationID: String?; let name: String; let amount: Double; var id: String { "\(month.timeIntervalSince1970)-\(name)" } }
 
     static func currencies(_ payments: [PaymentRecord]) -> [String] {
-        let counts = Dictionary(grouping: payments, by: { $0.money.currency }).mapValues(\.count)
+        let counts = Dictionary(grouping: payments.filter { !$0.isVoided }, by: { $0.money.currency }).mapValues(\.count)
         return counts.keys.sorted { (counts[$0]!, $1) > (counts[$1]!, $0) }
     }
 
@@ -761,7 +761,7 @@ enum SpendSeries {
 
     /// Running total of money paid in one currency, starting from zero at the coverage start.
     static func cumulative(_ payments: [PaymentRecord], currency: String, start: Date?) -> [Point] {
-        let records = payments.filter { $0.money.currency == currency && $0.paidAt <= .now }.sorted { $0.paidAt < $1.paidAt }
+        let records = payments.filter { !$0.isVoided && $0.money.currency == currency && $0.paidAt <= .now }.sorted { $0.paidAt < $1.paidAt }
         guard let first = records.first else { return [] }
         // One point per day: several payments at the same moment would otherwise share an x value,
         // and Swift Charts stacks area marks that share one.
@@ -780,12 +780,12 @@ enum SpendSeries {
 
     static func paidThisMonth(_ payments: [PaymentRecord], currency: String) -> Double {
         guard let start = Calendar.current.dateInterval(of: .month, for: .now)?.start else { return 0 }
-        return payments.filter { $0.money.currency == currency && $0.paidAt >= start && $0.paidAt <= .now }.map(signed).reduce(0, +)
+        return payments.filter { !$0.isVoided && $0.money.currency == currency && $0.paidAt >= start && $0.paidAt <= .now }.map(signed).reduce(0, +)
     }
 
     static func byProvider(_ payments: [PaymentRecord], accounts: [ConnectedAccount], currency: String) -> [Slice] {
         var sums: [String: (String?, Double)] = [:]
-        for record in payments where record.money.currency == currency {
+        for record in payments where !record.isVoided && record.money.currency == currency {
             let account = accounts.first { $0.id == record.accountID }
             let name = account.map { Catalogue.integration($0.integrationID)?.name ?? $0.integrationID } ?? "Unassigned"
             sums[name, default: (account?.integrationID, 0)].1 += signed(record)
@@ -800,7 +800,7 @@ enum SpendSeries {
         var result: [Month] = []
         for start in starts {
             guard let end = calendar.date(byAdding: .month, value: 1, to: start) else { continue }
-            let inMonth = payments.filter { $0.money.currency == currency && $0.paidAt >= start && $0.paidAt < end }
+            let inMonth = payments.filter { !$0.isVoided && $0.money.currency == currency && $0.paidAt >= start && $0.paidAt < end }
             let grouped = Dictionary(grouping: inMonth) { record in accounts.first { $0.id == record.accountID }?.integrationID ?? "" }
             if grouped.isEmpty { result.append(Month(month: start, integrationID: nil, name: "None", amount: 0)) }
             for (id, records) in grouped {

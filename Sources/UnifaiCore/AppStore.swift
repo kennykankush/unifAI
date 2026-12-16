@@ -5,7 +5,7 @@ import Combine
 public final class AppStore: ObservableObject {
     public typealias BalanceLoader = (String, String, Date) async throws -> BalanceSnapshot
     public typealias ReleaseLoader = (WatchedRepository, Date) async throws -> GitHubFetchResult
-    @Published public private(set) var state = PersistentState()
+    @Published public internal(set) var state = PersistentState()
     @Published public private(set) var refreshingAccounts: Set<UUID> = []
     @Published public private(set) var refreshingRepositories: Set<UUID> = []
     @Published public private(set) var loadFailure: String?
@@ -23,8 +23,8 @@ public final class AppStore: ObservableObject {
     @Published public internal(set) var refreshingTimeline = false
     @Published public internal(set) var hasXToken = false
     @Published public internal(set) var timelineErrors: [String: String] = [:]
-    @Published public private(set) var pendingProposals: [AgentProposal] = []
-    @Published public private(set) var proposalHistory: [AgentProposal] = []
+    @Published public internal(set) var pendingProposals: [AgentProposal] = []
+    @Published public internal(set) var proposalHistory: [AgentProposal] = []
     public let repository: StateRepository
     let vault: CredentialVault
     private let balances: BalanceLoader
@@ -47,11 +47,17 @@ public final class AppStore: ObservableObject {
     }
     func change(_ update: (inout PersistentState) throws -> Void) throws {
         guard loadFailure == nil else { throw ValidationError.message("Saving is disabled because the saved data could not be loaded.") }
-        var next = state
-        try update(&next)
-        guard next != state else { return }
-        try repository.save(next)
-        state = next
+        var didMutate = false
+        let saved = try repository.update { disk in
+            var next = FileManager.default.fileExists(atPath: repository.file.path) ? disk : state
+            let before = next
+            try update(&next)
+            if next != before {
+                didMutate = true
+                disk = next
+            }
+        }
+        if didMutate { state = saved }
     }
     private func validateCredential(_ credential: String) throws -> String {
         let value = credential.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -207,7 +213,9 @@ public final class AppStore: ObservableObject {
         if replacing { try vault.write(try validateCredential(credential), accountID: id) }
         do {
             try change { next in
-                let index = next.accounts.firstIndex { $0.id == id }!
+                guard let index = next.accounts.firstIndex(where: { $0.id == id }) else {
+                    throw ValidationError.message("Account no longer exists.")
+                }
                 next.accounts[index].label = name
                 if let parsedIdentity { next.accounts[index].loginIdentity = parsedIdentity }
                 if let parsedMethod { next.accounts[index].loginMethod = parsedMethod }
@@ -356,8 +364,10 @@ public final class AppStore: ObservableObject {
 
     public func removeAccount(_ id: UUID) throws {
         guard !refreshingAccounts.contains(id), loadFailure == nil else { throw ValidationError.message("Wait for the refresh to finish.") }
-        guard !state.payments.contains(where: { $0.accountID == id }), !state.subscriptions.contains(where: { $0.accountID == id }) else {
-            throw ValidationError.message("This account has financial records. Remove or reassign those records first.")
+        guard !state.activePayments.contains(where: { $0.accountID == id }),
+              !state.subscriptions.contains(where: { $0.accountID == id }),
+              !state.activeCreditGrants.contains(where: { $0.accountID == id }) else {
+            throw ValidationError.message("This account has financial records. Void, remove or reassign those records first.")
         }
         let previous = try vault.read(accountID: id)
         try vault.delete(accountID: id)
@@ -365,21 +375,26 @@ public final class AppStore: ObservableObject {
         catch { if let previous { try? vault.write(previous, accountID: id) }; throw error }
     }
     /// Previews importing rows without modifying state, returning the exact reconciliation plan.
-    public func previewImport(_ rows: [PaymentImport.Row], now: Date = .now) throws -> PaymentImport.Plan {
+    public func previewImport(_ rows: [PaymentImport.Row], allowCreateWallet: Bool = true,
+                              supersedePaymentIDs: [UUID] = [], now: Date = .now) throws -> PaymentImport.Plan {
         guard loadFailure == nil else { throw ValidationError.message("Repair the saved data before importing.") }
-        return try PaymentImport.plan(rows, into: state, now: now)
+        return try PaymentImport.plan(rows, into: state, allowCreateWallet: allowCreateWallet,
+                                      supersedePaymentIDs: supersedePaymentIDs, now: now)
     }
     /// Adds imported payments in one save. Rows already recorded (same wallet and receipt
     /// reference, or same wallet, day, amount and description) are skipped. Missing wallets for
-    /// a named service are created as manual accounts. Any invalid row rejects the whole file.
+    /// a named service are created as manual accounts when `allowCreateWallet` is true.
+    /// Any invalid row rejects the whole file.
     @discardableResult
-    public func importPayments(_ rows: [PaymentImport.Row], now: Date = .now) throws -> PaymentImport.Summary {
+    public func importPayments(_ rows: [PaymentImport.Row], allowCreateWallet: Bool = true,
+                               supersedePaymentIDs: [UUID] = [], now: Date = .now) throws -> PaymentImport.Summary {
         guard loadFailure == nil else { throw ValidationError.message("Repair the saved data before importing.") }
         var summary = PaymentImport.Summary()
         try change { next in
-            let plan = try PaymentImport.plan(rows, into: next, now: now)
+            let plan = try PaymentImport.plan(rows, into: next, allowCreateWallet: allowCreateWallet,
+                                              supersedePaymentIDs: supersedePaymentIDs, now: now)
             next = plan.nextState
-            for payment in next.payments where !payment.autoRecorded && payment.kind == .subscription {
+            for payment in next.payments where plan.importedPaymentIDs.contains(payment.id) && !payment.isVoided && !payment.autoRecorded && payment.kind == .subscription {
                 Self.reconcileDueManualSchedule(for: payment, in: &next, now: now)
             }
             summary = plan.summary
@@ -387,14 +402,19 @@ public final class AppStore: ObservableObject {
         return summary
     }
     /// If a confirmed subscription payment unambiguously settles a single active overdue/due manual
-    /// schedule on the same wallet, advance that schedule to its next billing date atomically.
+    /// schedule on the same wallet (matching currency and reasonable price range), advance that
+    /// schedule to its next billing date atomically.
     private static func reconcileDueManualSchedule(for payment: PaymentRecord, in state: inout PersistentState, now: Date) {
-        guard !payment.autoRecorded, payment.kind == .subscription, let accountID = payment.accountID else { return }
+        guard !payment.isVoided, !payment.autoRecorded, payment.kind == .subscription, let accountID = payment.accountID else { return }
         let cal = Calendar.current
         let today = cal.startOfDay(for: now)
         let matchingIndices = state.subscriptions.indices.filter { idx in
             let sub = state.subscriptions[idx]
             guard sub.accountID == accountID, sub.willRenew(at: now), !sub.recordsAutomatically else { return false }
+            guard payment.money.currency.caseInsensitiveCompare(sub.price.currency) == .orderedSame else { return false }
+            let low = sub.price.amount * Decimal(string: "0.5")!
+            let high = sub.price.amount * Decimal(string: "1.5")!
+            guard payment.money.amount >= low && payment.money.amount <= high else { return false }
             let dueDay = cal.startOfDay(for: sub.nextRenewal)
             guard dueDay <= today else { return false }
             let windowStart = cal.date(byAdding: .day, value: -7, to: dueDay) ?? dueDay.addingTimeInterval(-7 * 86400)
@@ -416,14 +436,39 @@ public final class AppStore: ObservableObject {
         try validateAccount(record.accountID)
         try change { next in
             if let index = next.payments.firstIndex(where: { $0.id == record.id }) {
+                let prior = next.payments[index]
                 var edited = record
-                edited.createdAt = next.payments[index].createdAt
-                edited.detection = next.payments[index].detection
-                edited.sourceReference = next.payments[index].sourceReference
+                edited.createdAt = prior.createdAt
+                edited.detection = prior.detection
+                edited.sourceReference = prior.sourceReference
+                edited.linkedScheduleID = record.linkedScheduleID ?? prior.effectiveScheduleID
+                edited.changeGroupID = record.changeGroupID ?? prior.changeGroupID
+                edited.supersedesPaymentID = record.supersedesPaymentID ?? prior.supersedesPaymentID
+                edited.supersededByPaymentID = record.supersededByPaymentID ?? prior.supersededByPaymentID
+                edited.voidedAt = record.voidedAt ?? prior.voidedAt
+                edited.voidReason = record.voidReason ?? prior.voidReason
                 edited.confirmedAt = now
+                if prior.autoRecorded || prior.isUnresolvedLowerBoundDetection {
+                    edited.verificationState = edited.verificationState ?? .userVerifiedAmount
+                } else {
+                    edited.verificationState = edited.verificationState ?? prior.verificationState ?? .confirmed
+                }
                 next.payments[index] = edited
+                if prior.autoRecorded && !edited.autoRecorded {
+                    next.record([TimelineEvent(
+                        id: "confirmed-\(edited.id.uuidString)",
+                        date: now,
+                        kind: .recorded,
+                        title: "Confirmed \(edited.description)",
+                        detail: "Verified \(edited.money.plainText) as confirmed (updated from \(prior.money.plainText)).",
+                        sourceName: "Unifai",
+                        accountID: edited.accountID,
+                        important: false
+                    )])
+                }
+            } else {
+                next.payments.append(record)
             }
-            else { next.payments.append(record) }
             if let coverage = next.historyCoverage, record.paidAt < coverage.start {
                 next.historyCoverage = .init(start: record.paidAt, completeForPeriod: false)
             }
@@ -437,9 +482,245 @@ public final class AppStore: ObservableObject {
             if next.historyCoverage != nil { next.historyCoverage?.completeForPeriod = false }
         }
     }
+
+    /// Reversibly voids a payment (excluded from all cash totals and reports; restorable in 1 click).
+    public func voidPayment(_ id: UUID, reason: String? = nil, now: Date = .now) throws {
+        guard state.payments.contains(where: { $0.id == id && !$0.isVoided }) else {
+            throw ValidationError.message("Payment not found or already voided.")
+        }
+        let cleanReason = reason?.trimmingCharacters(in: .whitespacesAndNewlines)
+        try change { next in
+            guard let idx = next.payments.firstIndex(where: { $0.id == id }) else { return }
+            next.payments[idx].voidedAt = now
+            next.payments[idx].voidReason = (cleanReason?.isEmpty == false) ? cleanReason : "Voided"
+            let voided = next.payments[idx]
+            next.record([TimelineEvent(
+                id: "voided-\(voided.id.uuidString)-\(Int(now.timeIntervalSince1970))",
+                date: now,
+                kind: .recorded,
+                title: "Voided \(voided.description)",
+                detail: "Excluded \(voided.money.plainText) from spending totals\(voided.voidReason.map { " — \($0)" } ?? ""). Reversible via restore.",
+                sourceName: "Unifai",
+                accountID: voided.accountID,
+                important: false
+            )])
+        }
+    }
+
+    /// Restores a previously voided payment back into active spending totals.
+    public func restorePayment(_ id: UUID, now: Date = .now) throws {
+        guard state.payments.contains(where: { $0.id == id && $0.isVoided }) else {
+            throw ValidationError.message("Payment not found or is not voided.")
+        }
+        try change { next in
+            guard let idx = next.payments.firstIndex(where: { $0.id == id }) else { return }
+            var candidate = next.payments[idx]
+            candidate.voidedAt = nil
+            candidate.voidReason = nil
+            candidate.supersededByPaymentID = nil
+            try Ledger.validate(candidate, existing: next.payments.filter { $0.id != id }, now: now)
+            next.payments[idx] = candidate
+            next.record([TimelineEvent(
+                id: "restored-\(candidate.id.uuidString)-\(Int(now.timeIntervalSince1970))",
+                date: now,
+                kind: .recorded,
+                title: "Restored \(candidate.description)",
+                detail: "Restored \(candidate.money.plainText) into active spending totals.",
+                sourceName: "Unifai",
+                accountID: candidate.accountID,
+                important: false
+            )])
+        }
+    }
+
+    /// Atomically supersedes an existing payment/estimate with a replacement confirmed payment while preserving provenance.
+    @discardableResult
+    public func supersedePayment(_ oldID: UUID, with replacement: PaymentRecord, reason: String? = nil, now: Date = .now) throws -> PaymentRecord {
+        guard let old = state.payments.first(where: { $0.id == oldID && !$0.isVoided }) else {
+            throw ValidationError.message("Target payment to supersede was not found or is already voided.")
+        }
+        try validateAccount(replacement.accountID)
+        var created = replacement
+        created.supersedesPaymentID = oldID
+        created.detection = replacement.detection ?? old.detection
+        created.linkedScheduleID = replacement.linkedScheduleID ?? old.effectiveScheduleID
+        created.sourceReference = replacement.sourceReference ?? (old.reference.isEmpty ? nil : old.reference)
+        created.confirmedAt = now
+        created.verificationState = .receiptMatched
+        try Ledger.validate(created, existing: state.payments.filter { $0.id != oldID }, now: now)
+        try change { next in
+            guard let idx = next.payments.firstIndex(where: { $0.id == oldID }) else { return }
+            next.payments[idx].voidedAt = now
+            next.payments[idx].voidReason = reason ?? "Superseded by \(created.money.plainText) receipt"
+            next.payments[idx].supersededByPaymentID = created.id
+            next.payments.append(created)
+            if let coverage = next.historyCoverage, created.paidAt < coverage.start {
+                next.historyCoverage = .init(start: created.paidAt, completeForPeriod: false)
+            }
+            Self.reconcileDueManualSchedule(for: created, in: &next, now: now)
+            next.record([TimelineEvent(
+                id: "superseded-\(oldID.uuidString)-\(created.id.uuidString)",
+                date: now,
+                kind: .recorded,
+                title: "Superseded \(old.description)",
+                detail: "Replaced \(old.money.plainText) with \(created.money.plainText) (\(created.description)).",
+                sourceName: "Unifai",
+                accountID: created.accountID ?? old.accountID,
+                important: false
+            )])
+        }
+        return created
+    }
+
+    /// Atomic mid-cycle plan upgrade or downgrade: updates the subscription schedule and optionally
+    /// logs the new plan charge and proration refund/credit in one linked transaction (`changeGroupID`).
+    public func applyPlanChange(scheduleID: UUID, newName: String, newPrice: Money, newCadence: BillingCadence,
+                                nextRenewal: Date, autoRecord: Bool? = nil, chargeAmount: Money? = nil,
+                                prorationCredit: Money? = nil, effectiveDate: Date = .now, reference: String = "",
+                                notes: String? = nil, now: Date = .now) throws {
+        guard let existing = state.subscriptions.first(where: { $0.id == scheduleID }) else {
+            throw ValidationError.message("Subscription schedule not found.")
+        }
+        let cleanName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        var updated = existing
+        updated.name = cleanName.isEmpty ? existing.name : cleanName
+        updated.price = newPrice
+        updated.cadence = newCadence
+        updated.nextRenewal = nextRenewal
+        updated.billingAnchorDay = Calendar.current.component(.day, from: nextRenewal)
+        if let autoRecord { updated.autoRecord = autoRecord }
+        updated.status = .active
+        updated.endsOn = nil
+        updated.pausedAt = nil
+        updated.snoozedUntil = nil
+        try Ledger.validate(updated)
+
+        let groupID = UUID()
+        let resolvedDate = min(effectiveDate, now)
+        let cleanRef = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        var newPayments: [PaymentRecord] = []
+        if let charge = chargeAmount {
+            var chargeRec = PaymentRecord(
+                accountID: updated.accountID,
+                description: "\(updated.name) (plan change)",
+                kind: .subscription,
+                money: charge,
+                paidAt: resolvedDate,
+                reference: cleanRef
+            )
+            chargeRec.linkedScheduleID = scheduleID
+            chargeRec.changeGroupID = groupID
+            chargeRec.verificationState = .confirmed
+            chargeRec.confirmedAt = now
+            newPayments.append(chargeRec)
+        }
+        if let credit = prorationCredit {
+            let creditRef = cleanRef.isEmpty ? "" : "\(cleanRef)-proration"
+            var creditRec = PaymentRecord(
+                accountID: updated.accountID,
+                description: "\(existing.name) proration credit",
+                kind: .refund,
+                money: credit,
+                paidAt: resolvedDate,
+                reference: creditRef
+            )
+            creditRec.linkedScheduleID = scheduleID
+            creditRec.changeGroupID = groupID
+            creditRec.verificationState = .confirmed
+            creditRec.confirmedAt = now
+            newPayments.append(creditRec)
+        }
+        var simulated = state.payments
+        for rec in newPayments {
+            try Ledger.validate(rec, existing: simulated, now: now)
+            simulated.append(rec)
+        }
+
+        try change { next in
+            guard let idx = next.subscriptions.firstIndex(where: { $0.id == scheduleID }) else { return }
+            next.subscriptions[idx] = updated
+            for rec in newPayments {
+                next.payments.append(rec)
+                if let coverage = next.historyCoverage, rec.paidAt < coverage.start {
+                    next.historyCoverage = .init(start: rec.paidAt, completeForPeriod: false)
+                }
+            }
+            var parts = ["\(existing.name) (\(existing.price.plainText)) → \(updated.name) (\(updated.price.plainText))"]
+            if let charge = chargeAmount { parts.append("charged \(charge.plainText)") }
+            if let credit = prorationCredit { parts.append("proration refund \(credit.plainText)") }
+            if let notes, !notes.isEmpty { parts.append(notes) }
+            next.record([TimelineEvent(
+                id: "plan-change-\(groupID.uuidString)",
+                date: now,
+                kind: .recorded,
+                title: "Plan change: \(updated.name)",
+                detail: parts.joined(separator: " · "),
+                sourceName: "Unifai",
+                accountID: updated.accountID,
+                important: false
+            )])
+        }
+    }
+
+    /// Saves a non-cash promotional credit or voucher grant (kept strictly outside cash paid totals).
+    @discardableResult
+    public func saveCreditGrant(_ grant: CreditGrant, now: Date = .now) throws -> CreditGrant {
+        try Ledger.validate(grant, existing: state.creditGrants ?? [], now: now)
+        try validateAccount(grant.accountID)
+        try change { next in
+            var grants = next.creditGrants ?? []
+            if let idx = grants.firstIndex(where: { $0.id == grant.id }) {
+                grants[idx] = grant
+            } else {
+                grants.append(grant)
+            }
+            next.creditGrants = grants
+            next.record([TimelineEvent(
+                id: "credit-grant-\(grant.id.uuidString)",
+                date: now,
+                kind: .recorded,
+                title: "Non-cash credit grant: \(grant.description)",
+                detail: "Recorded \(grant.money.plainText) (\(grant.source)) outside cash spend.",
+                sourceName: "Unifai",
+                accountID: grant.accountID,
+                important: false
+            )])
+        }
+        return grant
+    }
+
+    public func voidCreditGrant(_ id: UUID, now: Date = .now) throws {
+        try change { next in
+            guard var grants = next.creditGrants, let idx = grants.firstIndex(where: { $0.id == id && !$0.isVoided }) else {
+                throw ValidationError.message("Credit grant not found or already voided.")
+            }
+            grants[idx].voidedAt = now
+            next.creditGrants = grants
+        }
+    }
+
+    public func setAgentAutoApply(mode: AgentAutoApplyMode, cap: Money? = nil) throws {
+        if let cap {
+            guard cap.amount > 0, !cap.amount.isNaN, Money.validCurrency(cap.currency) else {
+                throw ValidationError.message("Enter a positive safety cap and valid ISO currency.")
+            }
+        }
+        try change { next in
+            next.agentAutoApplyMode = mode
+            if let cap {
+                next.agentAutoApplyCap = cap
+            } else if mode == .autopilot, next.agentAutoApplyCap == nil {
+                // Freeze an explicit cap on entering autopilot so changing displayCurrency later cannot escalate it!
+                next.agentAutoApplyCap = next.effectiveAutoApplyCap
+            }
+        }
+    }
     public func saveSubscription(_ schedule: SubscriptionSchedule) throws {
         try Ledger.validate(schedule); try validateAccount(schedule.accountID)
         var cleaned = schedule
+        if cleaned.billingAnchorDay == nil {
+            cleaned.billingAnchorDay = Calendar.current.component(.day, from: cleaned.nextRenewal)
+        }
         if cleaned.status == .paused { cleaned.endsOn = nil }
         try change { next in
             if let index = next.subscriptions.firstIndex(where: { $0.id == cleaned.id }) { next.subscriptions[index] = cleaned }
@@ -460,21 +741,25 @@ public final class AppStore: ObservableObject {
     }
 
     /// Sets or clears an end/cancellation date. If the end date is today or earlier, pauses immediately.
-    public func scheduleCancellation(_ id: UUID, on endDate: Date?, now: Date = .now) throws {
+    /// Optionally removes unconfirmed Auto entries belonging to this schedule when requested.
+    public func scheduleCancellation(_ id: UUID, on endDate: Date?, removeUnconfirmedAuto: Bool = false, now: Date = .now) throws {
         try change { next in
             guard let index = next.subscriptions.firstIndex(where: { $0.id == id }) else { return }
-            guard let endDate else {
-                next.subscriptions[index].endsOn = nil
-                return
-            }
-            if Calendar.current.startOfDay(for: now) >= Calendar.current.startOfDay(for: endDate) {
-                next.subscriptions[index].status = .paused
-                next.subscriptions[index].endsOn = nil
-                next.subscriptions[index].pausedAt = endDate
+            if let endDate {
+                if Calendar.current.startOfDay(for: now) >= Calendar.current.startOfDay(for: endDate) {
+                    next.subscriptions[index].status = .paused
+                    next.subscriptions[index].endsOn = nil
+                    next.subscriptions[index].pausedAt = endDate
+                } else {
+                    next.subscriptions[index].status = .active
+                    next.subscriptions[index].endsOn = endDate
+                    next.subscriptions[index].pausedAt = nil
+                }
             } else {
-                next.subscriptions[index].status = .active
-                next.subscriptions[index].endsOn = endDate
-                next.subscriptions[index].pausedAt = nil
+                next.subscriptions[index].endsOn = nil
+            }
+            if removeUnconfirmedAuto {
+                next.payments.removeAll { $0.scheduleID == id && $0.autoRecorded }
             }
         }
     }
@@ -488,6 +773,7 @@ public final class AppStore: ObservableObject {
         updated.pausedAt = nil
         updated.resumedAt = now
         updated.nextRenewal = nextRenewal
+        updated.billingAnchorDay = Calendar.current.component(.day, from: nextRenewal)
         updated.snoozedUntil = nil
         if let price { updated.price = price }
         if let autoRecord { updated.autoRecord = autoRecord }
@@ -519,22 +805,25 @@ public final class AppStore: ObservableObject {
                         var guardCount = 0
                         while schedule.nextRenewal <= now, schedule.nextRenewal >= earliest, guardCount < 60 {
                             if schedule.isStoppedByEndDate(schedule.nextRenewal) { break }
-                            let unconfirmedCount = next.payments.filter { $0.scheduleID == schedule.id && $0.autoRecorded }.count
+                            let unconfirmedCount = next.payments.filter { !$0.isVoided && $0.scheduleID == schedule.id && $0.autoRecorded }.count
                             if unconfirmedCount >= RenewalCheckIn.zombieAutoThreshold { break }
                             guardCount += 1
                             // If a confirmed subscription payment already landed on this wallet within ±5 days
                             // of the renewal date, advance the schedule without double-recording an Auto entry.
                             let alreadySettled = schedule.accountID != nil && next.payments.contains { payment in
-                                !payment.autoRecorded
+                                !payment.isVoided
+                                    && !payment.autoRecorded
                                     && payment.kind == .subscription
                                     && payment.accountID == schedule.accountID
+                                    && payment.money.currency.caseInsensitiveCompare(schedule.price.currency) == .orderedSame
                                     && abs(payment.paidAt.timeIntervalSince(schedule.nextRenewal)) <= 5 * 86400
                             }
                             if !alreadySettled {
                                 let day = schedule.nextRenewal.formatted(.iso8601.year().month().day())
-                                let payment = PaymentRecord(accountID: schedule.accountID, description: schedule.name, kind: .subscription, money: schedule.price,
+                                var payment = PaymentRecord(accountID: schedule.accountID, description: schedule.name, kind: .subscription, money: schedule.price,
                                                             paidAt: schedule.nextRenewal, reference: "auto-\(schedule.id.uuidString.prefix(8))-\(day)", scheduleID: schedule.id)
-                                if !next.payments.contains(where: { $0.reference == payment.reference && $0.accountID == payment.accountID }) {
+                                payment.verificationState = .autoScheduled
+                                if !next.payments.contains(where: { !$0.isVoided && $0.reference == payment.reference && $0.accountID == payment.accountID }) {
                                     next.payments.append(payment); recorded.append(payment)
                                 }
                             }
@@ -594,19 +883,25 @@ public final class AppStore: ObservableObject {
             var updated = next.subscriptions[sIdx]
             // If an unconfirmed Auto entry already exists for this schedule within ±7 days, confirm & update it instead of duplicating.
             if let autoIdx = next.payments.firstIndex(where: {
-                $0.scheduleID == scheduleID && $0.autoRecorded
+                !$0.isVoided && $0.scheduleID == scheduleID && $0.autoRecorded
                     && abs($0.paidAt.timeIntervalSince(updated.nextRenewal)) <= 7 * 86400
             }) {
                 var confirmed = next.payments[autoIdx]
                 confirmed.money = money
                 confirmed.paidAt = resolvedPaidAt
                 if !cleanRef.isEmpty { confirmed.reference = cleanRef }
+                confirmed.linkedScheduleID = scheduleID
                 confirmed.scheduleID = nil
                 confirmed.estimated = nil
+                confirmed.verificationState = .userVerifiedAmount
                 confirmed.confirmedAt = now
                 next.payments[autoIdx] = confirmed
             } else {
-                next.payments.append(candidatePayment)
+                var confirmed = candidatePayment
+                confirmed.linkedScheduleID = scheduleID
+                confirmed.verificationState = .confirmed
+                confirmed.confirmedAt = now
+                next.payments.append(confirmed)
             }
             if let coverage = next.historyCoverage, resolvedPaidAt < coverage.start {
                 next.historyCoverage = .init(start: resolvedPaidAt, completeForPeriod: false)
@@ -668,28 +963,59 @@ public final class AppStore: ObservableObject {
     /// Confirms all unconfirmed Auto payments belonging to a subscription schedule in one click.
     public func confirmAllAutoRenewals(for scheduleID: UUID, now: Date = .now) throws {
         try change { next in
-            for idx in next.payments.indices where next.payments[idx].scheduleID == scheduleID && next.payments[idx].autoRecorded {
+            var events: [TimelineEvent] = []
+            for idx in next.payments.indices where !next.payments[idx].isVoided && next.payments[idx].scheduleID == scheduleID && next.payments[idx].autoRecorded {
+                next.payments[idx].linkedScheduleID = scheduleID
                 next.payments[idx].scheduleID = nil
                 next.payments[idx].estimated = nil
+                next.payments[idx].verificationState = .userVerifiedAmount
                 next.payments[idx].confirmedAt = now
+                let p = next.payments[idx]
+                events.append(TimelineEvent(id: "confirmed-\(p.id.uuidString)", date: now, kind: .recorded,
+                                            title: "Confirmed \(p.description)", detail: "Confirmed \(p.money.plainText) renewal.",
+                                            sourceName: "Unifai", accountID: p.accountID, important: false))
             }
+            if !events.isEmpty { next.record(events) }
             if let sIdx = next.subscriptions.firstIndex(where: { $0.id == scheduleID }) {
                 next.subscriptions[sIdx].snoozedUntil = nil
             }
         }
     }
-    public func confirmPayment(_ id: UUID) throws {
-        try confirmPayments([id])
+    /// Explicitly confirms a single payment (including explicit per-row confirmation of a detected top-up).
+    public func confirmPayment(_ id: UUID, now: Date = .now) throws {
+        try confirmPayments([id], includeLowerBoundEstimates: true, now: now)
     }
 
     /// Marks multiple automatically recorded payments as confirmed in one save.
-    public func confirmPayments(_ ids: Set<UUID>, now: Date = .now) throws {
+    /// By default (`includeLowerBoundEstimates: false`), bulk confirmation skips balance-derived
+    /// lower-bound estimates ("top-up of at least X (detected)") so they remain reconcilable by receipts
+    /// instead of silently turning approximate lower bounds into confirmed cash spend.
+    public func confirmPayments(_ ids: Set<UUID>, includeLowerBoundEstimates: Bool = false, now: Date = .now) throws {
         guard !ids.isEmpty else { return }
         try change { next in
+            var events: [TimelineEvent] = []
             for index in next.payments.indices where ids.contains(next.payments[index].id) && next.payments[index].autoRecorded {
-                next.payments[index].scheduleID = nil; next.payments[index].estimated = nil
+                if !includeLowerBoundEstimates && next.payments[index].detection?.lowerBound == true {
+                    continue
+                }
+                next.payments[index].linkedScheduleID = next.payments[index].effectiveScheduleID
+                next.payments[index].scheduleID = nil
+                next.payments[index].estimated = nil
+                next.payments[index].verificationState = .userVerifiedAmount
                 next.payments[index].confirmedAt = now
+                let p = next.payments[index]
+                events.append(TimelineEvent(
+                    id: "confirmed-\(p.id.uuidString)",
+                    date: now,
+                    kind: .recorded,
+                    title: "Confirmed \(p.description)",
+                    detail: "Confirmed \(p.money.plainText) in Payments.",
+                    sourceName: "Unifai",
+                    accountID: p.accountID,
+                    important: false
+                ))
             }
+            if !events.isEmpty { next.record(events) }
         }
     }
 
@@ -744,8 +1070,8 @@ public final class AppStore: ObservableObject {
     /// a currency, does not reach back to the oldest payment, or is more than a day old.
     public func refreshRatesIfNeeded(now: Date = .now) async {
         guard let target = state.displayCurrency, !refreshingRates else { return }
-        let needed = Set(state.payments.map(\.money.currency) + [target]).filter { $0 != "EUR" && Money.validCurrency($0) }
-        guard !needed.isEmpty, let oldest = state.payments.map(\.paidAt).min() else { return }
+        let needed = Set(state.activePayments.map(\.money.currency) + [target]).filter { $0 != "EUR" && Money.validCurrency($0) }
+        guard !needed.isEmpty, let oldest = state.activePayments.map(\.paidAt).min() else { return }
         if let table = rates, needed.isSubset(of: Set(table.currencies)), now.timeIntervalSince(table.fetchedAt) < 86400,
            let first = table.rates.keys.min(), first <= RateTable.dayFormatter.string(from: oldest.addingTimeInterval(-7 * 86400)) { return }
         refreshingRates = true
@@ -786,7 +1112,7 @@ public final class AppStore: ObservableObject {
         if let id, !state.accounts.contains(where: { $0.id == id }) { throw ValidationError.message("Choose an existing account.") }
     }
     public func setCoverage(start: Date, complete: Bool, now: Date = .now) throws {
-        guard start <= now, state.payments.allSatisfy({ $0.paidAt >= start }) else {
+        guard start <= now, state.activePayments.allSatisfy({ $0.paidAt >= start }) else {
             throw ValidationError.message("Coverage must start on or before the earliest payment, and cannot start in the future.")
         }
         try change { $0.historyCoverage = .init(start: start, completeForPeriod: complete) }
@@ -802,8 +1128,11 @@ public final class AppStore: ObservableObject {
         refreshingAccounts.insert(id)
         defer { refreshingAccounts.remove(id) }
         do {
-            try change { $0.accounts[index].lastAttempt = now }
-            let account = state.accounts[index]
+            try change { next in
+                guard let current = next.accounts.firstIndex(where: { $0.id == id }) else { return }
+                next.accounts[current].lastAttempt = now
+            }
+            guard let account = state.accounts.first(where: { $0.id == id }) else { return }
             let credential: String
             if Catalogue.integration(account.integrationID)?.needsCredential == false { credential = "" }
             else {
@@ -815,7 +1144,7 @@ public final class AppStore: ObservableObject {
                 guard let current = next.accounts.firstIndex(where: { $0.id == id }) else { return }
                 let previous = next.accounts[current].snapshot
                 next.accounts[current].snapshot = snapshot; next.accounts[current].lastError = nil
-                let topUps = TopUpWatch.payments(old: previous, new: snapshot, account: next.accounts[current], recorded: next.payments, now: now)
+                let topUps = TopUpWatch.payments(old: previous, new: snapshot, account: next.accounts[current], recorded: next.payments, creditGrants: next.activeCreditGrants, now: now)
                 next.payments += topUps
                 next.record(AllowanceWatch.events(old: previous, new: snapshot, account: next.accounts[current], now: now)
                     + PlanWatch.events(old: previous, new: snapshot, account: next.accounts[current], now: now)
@@ -858,11 +1187,13 @@ public final class AppStore: ObservableObject {
         defer { refreshingRepositories.remove(id) }
         do {
             try change { next in
+                guard let current = next.repositories.firstIndex(where: { $0.id == id }) else { return }
                 next.githubRequests = recent + [now]
-                next.repositories[index].lastAttempt = now
-                next.repositories[index].nextAllowedRefresh = now.addingTimeInterval(1800)
+                next.repositories[current].lastAttempt = now
+                next.repositories[current].nextAllowedRefresh = now.addingTimeInterval(1800)
             }
-            let result = try await releases(state.repositories[index], now)
+            guard let repo = state.repositories.first(where: { $0.id == id }) else { return }
+            let result = try await releases(repo, now)
             try change { next in
                 guard let current = next.repositories.firstIndex(where: { $0.id == id }) else { return }
                 if let items = result.releases {
@@ -899,170 +1230,5 @@ public final class AppStore: ObservableObject {
         if error is URLError { return "The network request failed. Check your connection and try again. The last successful reading is preserved." }
         if error is ValidationError { return error.localizedDescription }
         return "Refresh failed. The last successful reading is preserved. Check your connection and saved data."
-    }
-
-    // MARK: - Agent Proposal Queue (Command Review Dock)
-
-    public var proposalOutbox: ProposalOutbox { ProposalOutbox(dataDirectory: repository.directory) }
-
-    public func reloadProposals() {
-        let outbox = proposalOutbox
-        pendingProposals = outbox.loadPending()
-        proposalHistory = outbox.loadHistory(limit: 30)
-    }
-
-    public func evaluateProposal(_ proposal: AgentProposal, now: Date = .now) -> AgentProposalGuardrails.Evaluation {
-        AgentProposalGuardrails.evaluate(proposal, against: state, now: now)
-    }
-
-    /// Validates, applies, logs Timeline provenance, and archives a pending agent proposal.
-    @discardableResult
-    public func approveProposal(_ id: UUID, now: Date = .now, triggerRefresh: Bool = true) throws -> AgentProposal {
-        guard loadFailure == nil else { throw ValidationError.message("Repair the saved data before approving proposals.") }
-        guard let proposal = pendingProposals.first(where: { $0.id == id }) else {
-            throw ValidationError.message("Proposal is no longer pending.")
-        }
-        let eval = AgentProposalGuardrails.evaluate(proposal, against: state, now: now)
-        guard eval.isValid else {
-            let reason = eval.checks.filter { $0.level == .error }.map(\.message).joined(separator: " ")
-            throw ValidationError.message(reason.isEmpty ? "Proposal failed validation." : reason)
-        }
-
-        var resolvedAccountID = eval.targetAccountID
-        switch proposal.action {
-        case .recordPayment(let accountID, let description, let kind, let money, let paidAt, let reference):
-            let record = PaymentRecord(accountID: accountID, description: description, kind: kind, money: money, paidAt: paidAt, reference: reference)
-            try savePayment(record, now: now)
-
-        case .upsertSubscription(let scheduleID, let accountID, let name, let price, let cadence, let nextRenewal, let autoRecord, let paidAt, let reference):
-            let existing = scheduleID.flatMap { sid in state.subscriptions.first { $0.id == sid } }
-            var schedule = existing ?? SubscriptionSchedule(
-                id: scheduleID ?? UUID(),
-                accountID: accountID,
-                name: name,
-                price: price,
-                cadence: cadence,
-                nextRenewal: nextRenewal,
-                autoRecord: autoRecord,
-                createdAt: now,
-                status: .active
-            )
-            schedule.accountID = accountID
-            schedule.name = name
-            schedule.price = price
-            schedule.cadence = cadence
-            schedule.nextRenewal = nextRenewal
-            schedule.autoRecord = autoRecord
-            if let paidAt {
-                let payment = PaymentRecord(accountID: accountID, description: name, kind: .subscription, money: price, paidAt: paidAt, reference: reference)
-                try saveSubscriptionWithPayment(schedule, payment: payment, now: now)
-            } else {
-                try saveSubscription(schedule)
-            }
-
-        case .renewalAction(let scheduleID, let decision, let amount, let paidAt, let reference, let updateFuturePrice, let snoozeDays, let endsOn, let removeUnconfirmedAuto):
-            switch decision {
-            case .markPaid:
-                try markRenewalPaid(scheduleID, amount: amount, paidAt: paidAt ?? now, reference: reference, updateFuturePrice: updateFuturePrice, now: now)
-            case .advanceAlreadyPaid:
-                try advanceRenewalWithoutPayment(scheduleID, now: now)
-            case .snooze:
-                try snoozeRenewalCheckIn(scheduleID, days: snoozeDays ?? 3, now: now)
-            case .cancelOrPause:
-                if let endsOn {
-                    try scheduleCancellation(scheduleID, on: endsOn, now: now)
-                } else {
-                    try cancelSubscriptionFromCheckIn(scheduleID, removeUnconfirmedAuto: removeUnconfirmedAuto, now: now)
-                }
-            }
-
-        case .updateAccountWiring(let accountID, let label, let loginIdentity, let loginMethod, let billingPlatform, let billingIdentity, let tags, let notes):
-            guard let existing = state.accounts.first(where: { $0.id == accountID }) else {
-                throw ValidationError.message("Account not found.")
-            }
-            let effectiveLabel = (label?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false) ? label! : existing.label
-            try updateAccount(
-                accountID,
-                label: effectiveLabel,
-                credential: "",
-                loginIdentity: loginIdentity.map { Optional($0) },
-                loginMethod: loginMethod.map { Optional($0) },
-                billingPlatform: billingPlatform.map { Optional($0) },
-                billingIdentity: billingIdentity.map { Optional($0) },
-                tags: tags.map { Optional($0) },
-                notes: notes.map { Optional($0) }
-            )
-
-        case .createManualWallet(let integrationID, let label, let loginIdentity, let loginMethod, let billingPlatform, let billingIdentity, let tags, let notes, let initialPlan):
-            let setup = initialPlan.map {
-                InitialSubscriptionSetup(name: $0.name, price: $0.price, cadence: $0.cadence, nextRenewal: $0.nextRenewal,
-                                         autoRecord: $0.autoRecord, paidAt: $0.paidAt, reference: $0.reference)
-            }
-            let created = try addAccountWithPlan(
-                integrationID: integrationID,
-                label: label,
-                billingScope: "",
-                mode: .manual,
-                credential: "",
-                loginIdentity: loginIdentity,
-                loginMethod: loginMethod,
-                billingPlatform: billingPlatform,
-                billingIdentity: billingIdentity,
-                tags: tags,
-                notes: notes,
-                initialSubscription: setup,
-                now: now
-            )
-            resolvedAccountID = created.id
-
-        case .importReceiptBatch(let csv):
-            let rows = try PaymentImport.parse(csv)
-            try importPayments(rows, now: now)
-
-        case .requestRefresh(let accountID):
-            if triggerRefresh {
-                Task { @MainActor in
-                    if let accountID { await self.refreshAccount(accountID, now: .now) }
-                    else { await self.refreshStaleAccounts(olderThan: 0, now: .now) }
-                }
-            }
-        }
-
-        // Record immutable provenance into Timeline (important: false so user isn't self-notified after clicking Approve).
-        let detailParts = ["Approved from \(proposal.displayAgentName)"] + (eval.diffChips.isEmpty ? [] : [eval.diffChips.joined(separator: " · ")])
-        let event = TimelineEvent(
-            id: "agent-proposal-\(proposal.id.uuidString)",
-            date: now,
-            kind: .recorded,
-            title: eval.headline,
-            detail: detailParts.joined(separator: " — "),
-            sourceName: proposal.displayAgentName,
-            accountID: resolvedAccountID,
-            important: false
-        )
-        try? change { next in next.record([event]) }
-
-        try proposalOutbox.archive(proposal, status: .approved, now: now)
-        reloadProposals()
-        return proposal
-    }
-
-    public func rejectProposal(_ id: UUID, now: Date = .now) throws {
-        guard let proposal = pendingProposals.first(where: { $0.id == id }) else { return }
-        try proposalOutbox.archive(proposal, status: .rejected, now: now)
-        reloadProposals()
-    }
-
-    @discardableResult
-    public func approveAllValidProposals(now: Date = .now, triggerRefresh: Bool = true) throws -> Int {
-        let snapshot = pendingProposals.reversed() // Oldest first for deterministic application
-        var applied = 0
-        for proposal in snapshot {
-            let eval = evaluateProposal(proposal, now: now)
-            guard eval.isValid else { continue }
-            _ = try approveProposal(proposal.id, now: now, triggerRefresh: triggerRefresh)
-            applied += 1
-        }
-        return applied
     }
 }

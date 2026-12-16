@@ -186,7 +186,8 @@ struct MainView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             try? store.captureCurrentMonthBudget()
             announce(store.recordDueRenewals()); announce(store.closePayAsYouGoPeriods())
-            store.reloadProposals()
+            let autoApplied = store.processAutoApplicableProposals()
+            if !autoApplied.isEmpty { Notifier.shared.notifyAutoApplied(autoApplied, store: store) }
         }
         .onChange(of: store.state) { _, _ in Notifier.shared.evaluate(store) }
         .onAppear {
@@ -209,10 +210,14 @@ struct MainView: View {
                     withAnimation(.snappy(duration: 0.24)) { dockExpanded.toggle() }
                 }
             }
-            store.reloadProposals()
+            let initialAuto = store.processAutoApplicableProposals()
+            if !initialAuto.isEmpty { Notifier.shared.notifyAutoApplied(initialAuto, store: store) }
             proposalWatcher.start(directory: store.proposalOutbox.directory) {
                 let previousIDs = Set(store.pendingProposals.map(\.id))
-                store.reloadProposals()
+                let autoApplied = store.processAutoApplicableProposals()
+                if !autoApplied.isEmpty {
+                    Notifier.shared.notifyAutoApplied(autoApplied, store: store)
+                }
                 let added = store.pendingProposals.filter { !previousIDs.contains($0.id) }
                 if !added.isEmpty {
                     withAnimation(.snappy(duration: 0.24)) {
@@ -461,10 +466,10 @@ struct MainView: View {
         default: return "In \(days) days"
         }
     }
-    private func paidTotals(for account: ConnectedAccount) -> [Money] { Ledger.paidTotals(store.state.payments.filter { $0.accountID == account.id }) }
+    private func paidTotals(for account: ConnectedAccount) -> [Money] { Ledger.paidTotals(store.state.activePayments.filter { $0.accountID == account.id }) }
     /// Payments feeding spending views: converted into the display currency when combining.
     private var spendPayments: [PaymentRecord] {
-        guard let target = store.state.displayCurrency, let rates = store.rates else { return store.state.payments }
+        guard let target = store.state.displayCurrency, let rates = store.rates else { return store.state.activePayments }
         return store.state.payments(in: target, rates: rates).converted
     }
     private var unconvertedPayments: [PaymentRecord] {
@@ -473,11 +478,11 @@ struct MainView: View {
     }
     private var combining: Bool { store.state.displayCurrency != nil && store.rates != nil }
     private var defaultDisplayCurrency: String {
-        let currencies = SpendSeries.currencies(store.state.payments)
+        let currencies = SpendSeries.currencies(store.state.activePayments)
         if let local = Locale.current.currency?.identifier, currencies.contains(local) { return local }
         return currencies.first ?? "USD"
     }
-    private var chartCurrencies: [String] { combining ? [store.state.displayCurrency!] : SpendSeries.currencies(store.state.payments) }
+    private var chartCurrencies: [String] { combining ? [store.state.displayCurrency!] : SpendSeries.currencies(store.state.activePayments) }
     private var activeCurrency: String { chartCurrencies.contains(chartCurrency) ? chartCurrency : (chartCurrencies.first ?? "USD") }
     private var currencyBinding: Binding<String> { Binding(get: { activeCurrency }, set: { chartCurrency = $0 }) }
 
@@ -506,7 +511,7 @@ struct MainView: View {
     private var conversionCaption: String? {
         guard let target = store.state.displayCurrency else { return nil }
         if store.rates == nil { return store.refreshingRates ? "Downloading exchange rates..." : nil }
-        let others = Set(store.state.payments.map(\.money.currency)).subtracting([target]).sorted()
+        let others = Set(store.state.activePayments.map(\.money.currency)).subtracting([target]).sorted()
         var text = others.isEmpty ? "All payments in \(target)" : "\(others.joined(separator: ", ")) converted to \(target) at ECB rates on each payment date, approximate"
         let skipped = unconvertedPayments.count
         if skipped > 0 { text += ". \(skipped) payment\(skipped == 1 ? "" : "s") in other units not included" }
@@ -909,7 +914,7 @@ struct MainView: View {
     }
 
     private var transactionsPanel: some View {
-        let items = Array(store.state.payments.filter { matches($0.description, accountName($0.accountID)) }.sorted { $0.paidAt > $1.paidAt }.prefix(5))
+        let items = Array(store.state.activePayments.filter { matches($0.description, accountName($0.accountID)) }.sorted { $0.paidAt > $1.paidAt }.prefix(5))
         return VStack(alignment: .leading, spacing: 8) {
             SectionHeading(title: "Transactions", subtitle: "Recorded") { SeeAllButton { destination = .payments } }
                 .padding(.bottom, 6)
@@ -936,29 +941,44 @@ struct MainView: View {
                 MoneyText(money: record.money, size: 15, prefix: refund ? "+" : "−")
                     .foregroundStyle(refund ? Palette.positive : Color.primary)
                 HStack(spacing: 6) {
-                    if record.autoRecorded { Chip(text: record.estimated == true ? "Estimate" : "Auto", tint: Palette.accentInk, symbol: "arrow.triangle.2.circlepath").help(record.estimated != true ? "Recorded from a subscription schedule. Import the receipt or choose Confirm to mark it as verified."
+                    if record.isVoided {
+                        Chip(text: "Voided", tint: .secondary, symbol: "minus.circle")
+                            .help(record.voidReason ?? "Excluded from cash totals; reversible")
+                    } else if record.autoRecorded {
+                        Chip(text: record.estimated == true ? "Estimate" : "Auto", tint: Palette.accentInk, symbol: "arrow.triangle.2.circlepath").help(record.estimated != true ? "Recorded from a subscription schedule. Import the receipt or choose Confirm to mark it as verified."
                                      : record.kind == .topUp ? "Detected from the provider's purchased total rising between two readings. Import the receipt to replace it, or edit the amount and confirm it."
-                                     : "Recorded from the last usage reading of the month. Import the invoice or choose Confirm to mark it as verified.") }
+                                     : "Recorded from the last usage reading of the month. Import the invoice or choose Confirm to mark it as verified.")
+                    }
                     Text(refund ? "Refunded" : record.kind.rawValue).font(.system(size: 11, weight: .medium)).foregroundStyle(refund ? Palette.positive : .secondary)
                 }
             }
             if actions {
-                if record.autoRecorded {
-                    Button { perform { try store.confirmPayment(record.id) } } label: { Image(systemName: "checkmark") }
-                        .buttonStyle(IconButtonStyle()).help("Confirm: the charge matches your receipt").accessibilityLabel("Confirm \(record.description)")
+                if record.isVoided {
+                    Button { perform { try store.restorePayment(record.id) } } label: { Image(systemName: "arrow.uturn.backward") }
+                        .buttonStyle(IconButtonStyle()).help("Restore payment to active ledger").accessibilityLabel("Restore \(record.description)")
+                } else {
+                    if record.autoRecorded {
+                        Button { perform { try store.confirmPayment(record.id) } } label: { Image(systemName: "checkmark") }
+                            .buttonStyle(IconButtonStyle()).help("Confirm: the charge matches your receipt").accessibilityLabel("Confirm \(record.description)")
+                    }
+                    Button { editor = .payment(record) } label: { Image(systemName: "pencil") }
+                        .buttonStyle(IconButtonStyle()).help("Edit").accessibilityLabel("Edit \(record.description)")
+                    Button { removal = .init(title: "Remove Payment?", action: { try store.removePayment(record.id) }) } label: { Image(systemName: "trash") }
+                        .buttonStyle(IconButtonStyle()).help("Remove").accessibilityLabel("Remove \(record.description)")
                 }
-                Button { editor = .payment(record) } label: { Image(systemName: "pencil") }
-                    .buttonStyle(IconButtonStyle()).help("Edit").accessibilityLabel("Edit \(record.description)")
-                Button { removal = .init(title: "Remove Payment?", action: { try store.removePayment(record.id) }) } label: { Image(systemName: "trash") }
-                    .buttonStyle(IconButtonStyle()).help("Remove").accessibilityLabel("Remove \(record.description)")
             }
         }
+        .opacity(record.isVoided ? 0.62 : 1)
         .padding(.horizontal, 10).padding(.vertical, 8)
         .background(RowHighlight())
         .contextMenu {
-            if record.autoRecorded { Button("Confirm Payment") { perform { try store.confirmPayment(record.id) } } }
-            Button("Edit") { editor = .payment(record) }
-            Button("Remove", role: .destructive) { removal = .init(title: "Remove Payment?", action: { try store.removePayment(record.id) }) }
+            if record.isVoided {
+                Button("Restore Payment") { perform { try store.restorePayment(record.id) } }
+            } else {
+                if record.autoRecorded { Button("Confirm Payment") { perform { try store.confirmPayment(record.id) } } }
+                Button("Edit") { editor = .payment(record) }
+                Button("Remove", role: .destructive) { removal = .init(title: "Remove Payment?", action: { try store.removePayment(record.id) }) }
+            }
         }
     }
 
@@ -1249,7 +1269,17 @@ struct MainView: View {
         let currency = activeCurrency
         let month = SpendSeries.paidThisMonth(spendPayments, currency: currency)
         let unconfirmed = store.unconfirmedPayments
-        let items = store.state.payments.filter { (paymentFilter == "All" || $0.autoRecorded) && matches($0.description, $0.reference, accountName($0.accountID), $0.money.currency) }.sorted { $0.paidAt > $1.paidAt }
+        let voidedCount = store.state.payments.filter(\.isVoided).count
+        let creditGrants = store.state.activeCreditGrants
+        let items = store.state.payments.filter { rec in
+            let filterMatch: Bool
+            switch paymentFilter {
+            case "Unconfirmed": filterMatch = !rec.isVoided && rec.autoRecorded
+            case "Voided": filterMatch = rec.isVoided
+            default: filterMatch = !rec.isVoided
+            }
+            return filterMatch && matches(rec.description, rec.reference, accountName(rec.accountID), rec.money.currency)
+        }.sorted { $0.paidAt > $1.paidAt }
         return VStack(alignment: .leading, spacing: 18) {
             pageHeader("Payments", combining ? "Settled charges and refunds from receipts. Shown in \(store.state.displayCurrency!); each payment keeps its recorded currency." : "Settled charges and refunds from receipts. Amounts stay grouped by currency.",
                        chip: month > 0 ? Chip(text: "+\(Money(Decimal(month), currency).amountText) \(currency) this month", tint: Palette.lime, symbol: "arrow.up.right", filled: true) : nil)
@@ -1295,6 +1325,12 @@ struct MainView: View {
                             .font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
                             .help("Pay-as-you-go usage so far this month (Azure and similar), recorded as a payment when the month closes")
                     }
+                    if !creditGrants.isEmpty {
+                        let grantSummary = Ledger.creditGrantTotals(creditGrants).map(\.plainText).joined(separator: " + ")
+                        Label("\(grantSummary) promo / vouchers (non-cash)", systemImage: "gift.fill")
+                            .font(.system(size: 11, weight: .semibold)).foregroundStyle(Palette.accentInk)
+                            .help("Tracked separately from cash paid so free vouchers never distort spending totals")
+                    }
                     Spacer(minLength: 0)
                     Chip(text: store.state.historyCoverage?.completeForPeriod == true ? "Complete for period" : "Partial history",
                          tint: store.state.historyCoverage?.completeForPeriod == true ? Palette.positive : Palette.warning)
@@ -1306,8 +1342,15 @@ struct MainView: View {
             }
             VStack(alignment: .leading, spacing: 4) {
                 SectionHeading(title: "History", subtitle: "\(items.count) record\(items.count == 1 ? "" : "s")") {
-                    if !unconfirmed.isEmpty || paymentFilter != "All" {
-                        SegmentedPills(options: ["All", "Unconfirmed"], selection: $paymentFilter) { $0 == "All" ? "All" : "Unconfirmed \(unconfirmed.count)" }
+                    if !unconfirmed.isEmpty || voidedCount > 0 || paymentFilter != "All" {
+                        let filterOptions = ["All"] + (!unconfirmed.isEmpty || paymentFilter == "Unconfirmed" ? ["Unconfirmed"] : []) + (voidedCount > 0 || paymentFilter == "Voided" ? ["Voided"] : [])
+                        SegmentedPills(options: filterOptions, selection: $paymentFilter) { opt in
+                            switch opt {
+                            case "Unconfirmed": return "Unconfirmed \(unconfirmed.count)"
+                            case "Voided": return "Voided \(voidedCount)"
+                            default: return "All"
+                            }
+                        }
                     }
                     Button { editor = .receiptImport } label: { Label("Import / Paste", systemImage: "square.and.arrow.down") }
                         .buttonStyle(PillButtonStyle(compact: true))

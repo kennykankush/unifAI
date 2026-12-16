@@ -1,12 +1,30 @@
 import Foundation
+import Darwin
 
-public struct StateRepository {
+public struct StateRepository: Sendable {
     public let directory: URL
     public var file: URL { directory.appendingPathComponent("state.json") }
+    public var lockFile: URL { directory.appendingPathComponent(".state.lock") }
     public var backupDirectory: URL { directory.appendingPathComponent("Backups", isDirectory: true) }
     public static let recentBackupLimit = 30
     public static let dailyBackupLimit = 14
     public init(directory: URL) { self.directory = directory }
+
+    /// Acquires an exclusive cross-process POSIX advisory lock (`flock`) around state mutations.
+    private func withFileLock<T>(_ body: () throws -> T) throws -> T {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let fd = open(lockFile.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { throw ValidationError.message("Could not open state lock file.") }
+        defer {
+            flock(fd, LOCK_UN)
+            close(fd)
+        }
+        guard flock(fd, LOCK_EX) == 0 else {
+            throw ValidationError.message("Could not acquire exclusive lock on state file.")
+        }
+        return try body()
+    }
+
     public func load() throws -> PersistentState {
         guard FileManager.default.fileExists(atPath: file.path) else { return PersistentState() }
         return try decode(Data(contentsOf: file))
@@ -16,7 +34,29 @@ public struct StateRepository {
         guard state.schemaVersion == 1 else { throw ValidationError.message("This data was written by a newer Unifai version. The file has been preserved.") }
         return state
     }
+
+    /// Atomic cross-process locked read-modify-write so concurrent writers never lose updates.
+    @discardableResult
+    public func update(now: Date = .now, _ transform: (inout PersistentState) throws -> Void) throws -> PersistentState {
+        try withFileLock {
+            let before = try load()
+            var state = before
+            try transform(&state)
+            guard state != before || !FileManager.default.fileExists(atPath: file.path) else {
+                return before
+            }
+            try saveUnlocked(state, now: now)
+            return state
+        }
+    }
+
     public func save(_ state: PersistentState, now: Date = .now) throws {
+        try withFileLock {
+            try saveUnlocked(state, now: now)
+        }
+    }
+
+    private func saveUnlocked(_ state: PersistentState, now: Date) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -53,18 +93,20 @@ public struct StateRepository {
 
     /// Explicit recovery only. The displaced file is preserved byte-for-byte, even if corrupt.
     public func restore(backup name: String, now: Date = .now) throws -> PersistentState {
-        guard let selected = try backupFiles().first(where: { $0.lastPathComponent == name }) else {
-            throw ValidationError.message("That backup is unavailable. Choose another saved copy.")
+        try withFileLock {
+            guard let selected = try backupFiles().first(where: { $0.lastPathComponent == name }) else {
+                throw ValidationError.message("That backup is unavailable. Choose another saved copy.")
+            }
+            let data = try Data(contentsOf: selected)
+            let restored = try decode(data)
+            if FileManager.default.fileExists(atPath: file.path) {
+                try prepareBackups()
+                let preserved = backupDirectory.appendingPathComponent("preserved-\(stamp(now))-\(UUID().uuidString).json")
+                try writePrivate(Data(contentsOf: file), to: preserved)
+            }
+            try writePrivate(data, to: file)
+            return restored
         }
-        let data = try Data(contentsOf: selected)
-        let restored = try decode(data)
-        if FileManager.default.fileExists(atPath: file.path) {
-            try prepareBackups()
-            let preserved = backupDirectory.appendingPathComponent("preserved-\(stamp(now))-\(UUID().uuidString).json")
-            try writePrivate(Data(contentsOf: file), to: preserved)
-        }
-        try writePrivate(data, to: file)
-        return restored
     }
 
     private func writePrivate(_ data: Data, to url: URL) throws {

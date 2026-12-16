@@ -127,7 +127,7 @@ cask "unifai" do
 
   url "https://github.com/$repo/releases/download/v#{version}/Unifai-#{version}.zip"
   name "Unifai"
-  desc "Local hub for AI wallets, spend, renewals and releases, with a read-only MCP server"
+  desc "Local hub for AI wallets, spend, renewals and releases, with an agentic MCP server"
   homepage "https://github.com/$repo"
 
   depends_on arch: :arm64

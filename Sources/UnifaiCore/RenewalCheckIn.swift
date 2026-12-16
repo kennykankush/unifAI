@@ -76,9 +76,11 @@ public enum RenewalCheckIn {
         let windowStart = cal.date(byAdding: .day, value: -7, to: cal.startOfDay(for: schedule.nextRenewal)) ?? schedule.nextRenewal.addingTimeInterval(-7 * 86400)
         return payments
             .filter { payment in
-                !payment.autoRecorded
+                !payment.isVoided
+                    && !payment.autoRecorded
                     && payment.kind == .subscription
                     && payment.accountID == accountID
+                    && payment.money.currency == schedule.price.currency
                     && payment.paidAt >= windowStart
                     && payment.paidAt <= now
             }
@@ -104,7 +106,7 @@ public enum RenewalCheckIn {
                 if let accountID = schedule.accountID, let pausedAt = schedule.pausedAt {
                     let cutoff = max(pausedAt, now.addingTimeInterval(-35 * 86400))
                     if let shock = state.payments
-                        .filter({ !$0.autoRecorded && $0.kind == .subscription && $0.accountID == accountID && $0.paidAt > cutoff && $0.paidAt <= now })
+                        .filter({ !$0.isVoided && !$0.autoRecorded && $0.kind == .subscription && $0.accountID == accountID && $0.paidAt > cutoff && $0.paidAt <= now })
                         .sorted(by: { $0.paidAt > $1.paidAt })
                         .first {
                         items.append(Item(
@@ -127,7 +129,7 @@ public enum RenewalCheckIn {
 
             // 2. Unconfirmed Auto charges belonging to this schedule.
             let unconfirmedAuto = state.payments
-                .filter { $0.scheduleID == schedule.id && $0.autoRecorded }
+                .filter { !$0.isVoided && $0.scheduleID == schedule.id && $0.autoRecorded }
                 .sorted { $0.paidAt > $1.paidAt }
 
             if unconfirmedAuto.count >= zombieAutoThreshold && !isSnoozed {

@@ -1,13 +1,13 @@
 import Foundation
 import UnifaiCore
 
-// Unifai MCP server: newline-delimited JSON-RPC 2.0 over stdio.
-// Single-writer safety: reads state.json and writes ONLY additive proposal files into proposals/ for
-// 1-click user approval inside Unifai.app. Never modifies state.json, never opens Keychain, never
-// touches the network, and exposes zero delete tools.
+// Unifai MCP server (v0.5.0): newline-delimited JSON-RPC 2.0 over stdio.
+// Single-writer safety: reads state.json and writes ONLY immutable append-only proposal & withdrawal
+// files into proposals/ for approval (or user-configured auto-apply) inside Unifai.app.
+// Never modifies state.json, never opens Keychain, never touches the network, and never mutates/deletes existing files.
 
-let serverVersion = "0.4.0"
-let supportedProtocols = ["2025-06-18", "2025-03-26", "2024-11-05"]
+let serverVersion = "0.5.0"
+let supportedProtocols = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"]
 
 func dataDirectory() -> URL {
     let args = CommandLine.arguments
@@ -24,118 +24,18 @@ let repository = StateRepository(directory: dataDirectory())
 
 struct ToolError: Error { let message: String }
 
-let tools: [[String: Any]] = [
-    [
-        "name": "get_overview",
-        "title": "AI spending overview",
-        "description": "Start here. Summarises the user's AI accounts: remaining credit per account and currency, ChatGPT and Claude plans, Codex usage windows, OpenAI API spend, total money paid, renewals due in the next 30 days, and accounts whose readings are stale or failed. Values are the last readings saved by the Unifai app.",
-        "inputSchema": ["type": "object", "properties": [String: Any](), "additionalProperties": false],
-        "annotations": ["readOnlyHint": true, "openWorldHint": false]
-    ],
-    [
-        "name": "get_balances",
-        "title": "Account balances",
-        "description": "Per-account wallet readings: remaining credit (OpenRouter, DeepSeek, Codex credits), provider-reported spend (OpenAI API, last 30 days), the subscription plan (ChatGPT, Claude) and usage windows such as Codex's 5-hour and weekly limits with percent used and reset time. Includes when each reading was observed and whether it is stale. Never sum across accounts or currencies.",
-        "inputSchema": [
-            "type": "object",
-            "properties": ["provider": ["type": "string", "description": "Optional filter matched against provider id or name, account label or billing owner, e.g. \"openrouter\", \"deepseek\", \"work\"."]],
-            "additionalProperties": false
-        ],
-        "annotations": ["readOnlyHint": true, "openWorldHint": false]
-    ],
-    [
-        "name": "get_spending",
-        "title": "Money paid",
-        "description": "Recorded payments and refunds, including estimates and automatic renewals. Returns stable payment IDs and confirmation status. Totals stay per currency; use get_spending_breakdown to explain the dashboard including accruing usage.",
-        "inputSchema": [
-            "type": "object",
-            "properties": [
-                "since": ["type": "string", "description": "Optional ISO 8601 date (YYYY-MM-DD). Only payments on or after this date."],
-                "limit": ["type": "integer", "minimum": 0, "maximum": 200, "description": "Maximum payments to list, newest first. Default 20."]
-            ],
-            "additionalProperties": false
-        ],
-        "annotations": ["readOnlyHint": true, "openWorldHint": false]
-    ],
-    [
-        "name": "get_renewals",
-        "title": "Subscription renewals",
-        "description": "Expected subscription renewals (for example ChatGPT, Claude or Cursor plans) with amount, cadence and days until the next charge. These are expectations, not payments.",
-        "inputSchema": [
-            "type": "object",
-            "properties": ["within_days": ["type": "integer", "minimum": 0, "description": "Optional. Only renewals due within this many days (overdue ones included)."]],
-            "additionalProperties": false
-        ],
-        "annotations": ["readOnlyHint": true, "openWorldHint": false]
-    ],
-    [
-        "name": "get_headroom",
-        "title": "Where there is capacity now",
-        "description": "Ranks saved wallet capacity: plan allowances, prepaid credit, then pay-as-you-go. Stale or failed readings are not treated as usable; unmeasured accounts are listed separately. Includes reset times and budget. This does not assess whether a model suits a task or whether a provider is currently operational.",
-        "inputSchema": ["type": "object", "properties": [String: Any](), "additionalProperties": false],
-        "annotations": ["readOnlyHint": true, "openWorldHint": false]
-    ],
-    [
-        "name": "get_timeline",
-        "title": "What changed",
-        "description": "Recent events for the user's AI accounts and providers, newest first: usage limits reached, scheduled and early resets (for example when OpenAI resets Codex limits for everyone), free resets granted, cost spikes on cloud services, provider status incidents, releases of tools they use and posts from followed X accounts.",
-        "inputSchema": [
-            "type": "object",
-            "properties": [
-                "kinds": ["type": "array", "items": ["type": "string", "enum": TimelineKind.allCases.map { $0.rawValue.lowercased() }], "description": "Optional. Only these kinds."],
-                "since": ["type": "string", "description": "Optional ISO 8601 date (YYYY-MM-DD)."],
-                "limit": ["type": "integer", "minimum": 0, "maximum": 200, "description": "Maximum events. Default 30."]
-            ],
-            "additionalProperties": false
-        ],
-        "annotations": ["readOnlyHint": true, "openWorldHint": false]
-    ]
-] + AgentTools.definitions + AgentProposalTools.definitions
-
-func parseDate(_ text: String) -> Date? {
-    let day = DateFormatter()
-    day.locale = Locale(identifier: "en_US_POSIX"); day.timeZone = .current; day.dateFormat = "yyyy-MM-dd"
-    if let date = day.date(from: text) { return date }
-    return ISO8601DateFormatter().date(from: text)
-}
+/// 19 focused tools: 11 strictly validated read tools + 8 strictly validated write/queue tools.
+let tools: [[String: Any]] = AgentTools.definitions + AgentProposalTools.definitions
 
 func callTool(_ name: String, _ arguments: [String: Any]) throws -> Data {
     let state: PersistentState
     do { state = try repository.load() }
     catch { throw ToolError(message: "Could not read Unifai data at \(repository.file.path): \(error.localizedDescription)") }
-    let encoder = AgentReport.encoder()
-    switch name {
-    case "get_overview":
-        return try encoder.encode(AgentReport.overview(state, rates: RateStore(directory: repository.directory).load()))
-    case "get_balances":
-        return try encoder.encode(AgentReport.balances(state, provider: arguments["provider"] as? String))
-    case "get_spending":
-        var since: Date?
-        if let text = arguments["since"] as? String {
-            guard let date = parseDate(text) else { throw ToolError(message: "since must be a date like 2026-10-01.") }
-            since = date
-        }
-        let limit = min(200, max(0, (arguments["limit"] as? NSNumber)?.intValue ?? 20))
-        return try encoder.encode(AgentReport.spending(state, since: since, limit: limit, rates: RateStore(directory: repository.directory).load()))
-    case "get_renewals":
-        return try encoder.encode(AgentReport.renewals(state, withinDays: (arguments["within_days"] as? NSNumber)?.intValue))
-    case "get_headroom":
-        return try encoder.encode(AgentReport.headroom(state, rates: RateStore(directory: repository.directory).load()))
-    case "get_timeline":
-        var since: Date?
-        if let text = arguments["since"] as? String {
-            guard let date = parseDate(text) else { throw ToolError(message: "since must be a date like 2026-10-01.") }
-            since = date
-        }
-        let kinds = (arguments["kinds"] as? [String]).map { Set($0.map { $0.lowercased() }) }
-        let limit = min(200, max(0, (arguments["limit"] as? NSNumber)?.intValue ?? 30))
-        return try encoder.encode(AgentReport.timeline(state, kinds: kinds, since: since, limit: limit))
-    default:
-        if AgentProposalTools.handles(name) {
-            return try AgentProposalTools.call(name, arguments: arguments, state: state, dataDirectory: repository.directory)
-        }
-        return try AgentTools.call(name, arguments: arguments, state: state, rates: RateStore(directory: repository.directory).load())
+    if AgentProposalTools.handles(name) {
+        return try AgentProposalTools.call(name, arguments: arguments, state: state, dataDirectory: repository.directory)
     }
+    let rates = RateStore(directory: repository.directory).load()
+    return try AgentTools.call(name, arguments: arguments, state: state, rates: rates, dataDirectory: repository.directory)
 }
 
 func send(_ object: [String: Any]) {
@@ -158,7 +58,7 @@ func handle(_ message: [String: Any]) {
             "protocolVersion": supportedProtocols.contains(requested) ? requested : supportedProtocols[0],
             "capabilities": ["tools": ["listChanged": false]],
             "serverInfo": ["name": "unifai", "title": "Unifai", "version": serverVersion],
-            "instructions": "Unifai agentic finance MCP server (v0.4.0). Start with get_overview, get_data_health, get_renewal_checkins, and get_account_graph. Explain totals with get_spending_breakdown; inspect evidence with get_payment; find receipts to reconcile with get_unconfirmed_payments. Use get_account_details for cloud resource costs and wallet coverage, get_renewal_outlook for expected charges, get_headroom before heavy work and get_timeline for recent changes. To propose changes, use the additive propose_* tools (propose_payment, propose_subscription, propose_renewal_action, propose_account_wiring, propose_receipt_batch, request_refresh) with a stable idempotency_key and your source_agent name. Proposals are queued into Unifai's Command Review Dock for 1-click user approval; state.json is never modified directly, no credentials are accessed, and no destructive deletes exist. Always respect freshness and keep paid, estimated, accruing, expected and remaining-credit measures separate."
+            "instructions": "Unifai agentic finance MCP server (v0.5.0). Start EVERY conversation with get_workspace to get ledger_state_hash, all wallets (with UUID + canonical handle like x-api:personal), all subscription schedules WITH schedule_id (active, cancelling, and paused), non-cash credit grants/vouchers, pending proposals, urgent check-ins, and data health. Use list_catalogue before creating a wallet for an unknown provider. Use get_spending_breakdown, get_account_details, get_payment, get_renewals (view=all|outlook|checkins), get_monthly_close, get_headroom, get_timeline, get_mcp_activity, and list_proposals for deep inspection. For multi-step edits (e.g. plan upgrade with proration, receipt import + superseding old estimates + promo vouchers + wallet label fix), bundle everything into ONE atomic stage_changeset call; preview first with dry_run: true and pass base_ledger_hash from get_workspace. Use withdraw_proposal (or supersedes_proposal_id) to cleanly retract mistaken pending drafts. All account parameters accept UUIDs or canonical handles (fail-closed on ambiguity). state.json is never modified directly by MCP; all changes flow through append-only proposals/ into Unifai.app. Always keep cash paid, estimates/lower-bound detections, accruing usage, expected renewals, remaining credit, and non-cash vouchers separate."
         ])
     case "ping":
         reply(id, result: [:])
@@ -167,8 +67,17 @@ func handle(_ message: [String: Any]) {
     case "tools/call":
         guard let name = params["name"] as? String else { return fail(id, code: -32602, message: "Missing tool name.") }
         guard tools.contains(where: { $0["name"] as? String == name }) else { return fail(id, code: -32602, message: "Unknown tool: \(name)") }
+        let rawArgs = params["arguments"]
+        let toolArgs: [String: Any]
+        if rawArgs == nil || rawArgs is NSNull {
+            toolArgs = [:]
+        } else if let dict = rawArgs as? [String: Any] {
+            toolArgs = dict
+        } else {
+            return fail(id, code: -32602, message: "arguments must be a JSON object.")
+        }
         do {
-            let data = try callTool(name, params["arguments"] as? [String: Any] ?? [:])
+            let data = try callTool(name, toolArgs)
             var result: [String: Any] = ["content": [["type": "text", "text": String(decoding: data, as: UTF8.self)]], "isError": false]
             if let structured = try? JSONSerialization.jsonObject(with: data) {
                 result["structuredContent"] = structured is [Any] ? ["items": structured] : structured

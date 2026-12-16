@@ -12,6 +12,7 @@ final class ProposalWatcher {
     private var fileDescriptor: CInt = -1
     private var debounceTask: Task<Void, Never>?
     private var watchingPath: String?
+    private var pendingRearm = false
 
     func start(directory: URL, onChange: @escaping @MainActor () -> Void) {
         if watchingPath == directory.path, source != nil { return }
@@ -21,18 +22,27 @@ final class ProposalWatcher {
         guard fd >= 0 else { return }
         fileDescriptor = fd
         watchingPath = directory.path
+        let dirURL = directory
         let src = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd,
             eventMask: [.write, .extend, .rename, .delete, .attrib],
             queue: DispatchQueue.global(qos: .utility)
         )
-        src.setEventHandler { [weak self] in
+        src.setEventHandler { [weak self, weak src] in
+            let flags = src?.data ?? []
+            let sawStructuralChange = flags.contains(.delete) || flags.contains(.rename)
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if sawStructuralChange { self.pendingRearm = true }
                 self.debounceTask?.cancel()
                 self.debounceTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(160))
                     guard !Task.isCancelled else { return }
+                    if self.pendingRearm {
+                        self.pendingRearm = false
+                        self.stop()
+                        self.start(directory: dirURL, onChange: onChange)
+                    }
                     onChange()
                 }
             }
@@ -248,10 +258,24 @@ struct CommandReviewDock: View {
     var body: some View {
         if let proposal = currentProposal {
             let eval = store.evaluateProposal(proposal)
-            let validCount = proposals.filter { store.evaluateProposal($0).isValid }.count
+            let validCount = proposals.filter {
+                let e = store.evaluateProposal($0)
+                return e.isValid && !e.hasConflicts
+            }.count
             VStack(alignment: .leading, spacing: 14) {
                 headerRow(proposal: proposal)
                 bodyRow(proposal: proposal, eval: eval)
+                if !eval.conflicts.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11)).padding(.top, 1)
+                        Text(eval.conflicts.joined(separator: " "))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .foregroundStyle(Palette.warning)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Palette.warning.opacity(0.14)))
+                }
                 if let actionError {
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 11))
@@ -506,7 +530,8 @@ struct CommandReviewDock: View {
             let mods = event.modifierFlags.intersection([.command, .control, .option])
             guard mods.isEmpty else { return event }
             if NSApp.keyWindow?.attachedSheet != nil { return event }
-            if NSApp.keyWindow?.firstResponder is NSTextView { return event }
+            let responder = NSApp.keyWindow?.firstResponder
+            if responder is NSTextView || responder is NSTextField { return event }
             guard let proposal = current else { return event }
             switch event.keyCode {
             case 123: // Left arrow
@@ -532,12 +557,26 @@ struct CommandReviewDock: View {
     private func actionSymbol(_ action: AgentProposal.Action) -> String {
         switch action {
         case .recordPayment: return "arrow.up.right.circle.fill"
+        case .editPayment: return "pencil.circle.fill"
+        case .confirmPayment: return "checkmark.seal.fill"
+        case .supersedePayment: return "arrow.triangle.2.circlepath.circle.fill"
+        case .voidPayment: return "minus.circle.fill"
+        case .restorePayment: return "arrow.uturn.backward.circle.fill"
+        case .recordCreditGrant: return "gift.fill"
+        case .voidCreditGrant: return "gift"
         case .upsertSubscription: return "repeat.circle.fill"
+        case .planChange: return "arrow.up.arrow.down.circle.fill"
         case .renewalAction: return "calendar.badge.checkmark"
+        case .removeSubscription: return "trash.circle"
         case .updateAccountWiring: return "point.3.connected.trianglepath.dotted"
         case .createManualWallet: return "wallet.pass.fill"
+        case .switchAccountToManual: return "hand.raised.circle.fill"
+        case .removeAccount: return "wallet.pass"
+        case .setLowBalanceAlert: return "bell.badge.fill"
         case .importReceiptBatch: return "doc.text.fill"
+        case .updateSettings: return "slider.horizontal.3"
         case .requestRefresh: return "arrow.clockwise"
+        case .changeSet: return "square.stack.3d.up.fill"
         }
     }
 
@@ -557,6 +596,8 @@ struct AgentAccessPopover: View {
 
     @State private var hosts: [AgentHostStatus] = []
     @State private var copiedHostID: String?
+    @State private var capInput: String = ""
+    @State private var policyError: String?
 
     private var connectedCount: Int { hosts.filter(\.connected).count }
 
@@ -569,7 +610,7 @@ struct AgentAccessPopover: View {
                         Text("Agent Access")
                             .font(.system(size: 16, weight: .bold))
                             .tracking(-0.3)
-                        Text("unifai-mcp v0.4")
+                        Text("unifai-mcp v0.5")
                             .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                             .foregroundStyle(Palette.accentInk)
                             .padding(.horizontal, 7).padding(.vertical, 2)
@@ -598,6 +639,74 @@ struct AgentAccessPopover: View {
                 }
             }
 
+            // Agent Autonomy Policy
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "bolt.shield.fill")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(Palette.accentInk)
+                    Text("Agent Autonomy Mode")
+                        .font(.system(size: 12, weight: .bold))
+                    Spacer()
+                    Text(store.state.effectiveAutoApplyMode.title)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                }
+                Picker("Autonomy", selection: Binding(
+                    get: { store.state.effectiveAutoApplyMode },
+                    set: { mode in
+                        do {
+                            try store.setAgentAutoApply(mode: mode)
+                            policyError = nil
+                        } catch { policyError = error.localizedDescription }
+                    }
+                )) {
+                    Text("Supervised").tag(AgentAutoApplyMode.supervised)
+                    Text("0-Cash Auto").tag(AgentAutoApplyMode.metadataOnly)
+                    Text("Autopilot").tag(AgentAutoApplyMode.autopilot)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                Text(store.state.effectiveAutoApplyMode.detail)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                if store.state.effectiveAutoApplyMode == .autopilot {
+                    HStack(spacing: 8) {
+                        Text("Max auto-apply net delta:")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        TextField("50", text: $capInput)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 68)
+                            .font(.system(size: 11.5, design: .monospaced))
+                        Text(store.state.effectiveAutoApplyCap.currency)
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Button("Save") {
+                            if let amt = Money.parseAmount(capInput), amt > 0 {
+                                do {
+                                    try store.setAgentAutoApply(mode: .autopilot, cap: Money(amt, store.state.effectiveAutoApplyCap.currency))
+                                    policyError = nil
+                                } catch { policyError = error.localizedDescription }
+                            } else {
+                                policyError = "Enter a positive cap amount."
+                            }
+                        }
+                        .buttonStyle(PillButtonStyle(compact: true))
+                    }
+                }
+                if let policyError {
+                    Text(policyError).font(.system(size: 11)).foregroundStyle(Palette.negative)
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Palette.raised))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Palette.border, lineWidth: 1))
+
             // Security Contract
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
@@ -608,14 +717,14 @@ struct AgentAccessPopover: View {
                         .font(.system(size: 12, weight: .bold))
                 }
                 VStack(alignment: .leading, spacing: 5) {
-                    contractLine("Single-writer safety", "Agents write only to proposals/, never state.json.")
+                    contractLine("Single-writer safety", "Agents write only append-only proposals/, never state.json.")
                     contractLine("Zero secrets & offline", "unifai-mcp never opens Keychain or touches the network.")
-                    contractLine("Additive only", "Zero delete tools. Every ledger change awaits your click.")
+                    contractLine("Reversible & auditable", "Soft-void ledger + atomic Change Sets + conflict guardrails.")
                 }
                 HStack(spacing: 6) {
-                    capabilityPill("15 read tools")
-                    capabilityPill("6 propose_* tools")
-                    capabilityPill("Idempotent queue")
+                    capabilityPill("11 read tools")
+                    capabilityPill("8 write/queue tools")
+                    capabilityPill("Atomic Change Sets")
                 }
                 .padding(.top, 2)
             }
@@ -654,7 +763,10 @@ struct AgentAccessPopover: View {
         .padding(18)
         .frame(width: 440)
         .background(Palette.surface)
-        .onAppear { refreshHosts() }
+        .onAppear {
+            refreshHosts()
+            capInput = store.state.effectiveAutoApplyCap.amount.description
+        }
     }
 
     private func hostRow(_ host: AgentHostStatus) -> some View {
@@ -734,14 +846,21 @@ struct AgentAccessPopover: View {
     }
 
     private func historyRow(_ proposal: AgentProposal) -> some View {
-        let eval = store.evaluateProposal(proposal)
-        let approved = proposal.status == .approved
+        let headline = proposal.resolvedHeadline ?? store.evaluateProposal(proposal).headline
+        let (symbol, tint, statusLabel): (String, Color, String) = {
+            switch proposal.status {
+            case .approved: return ("checkmark.circle.fill", Palette.positive, "Approved")
+            case .rejected: return ("xmark.circle.fill", .secondary, "Rejected")
+            case .withdrawn: return ("arrow.uturn.backward.circle.fill", Palette.warning, "Withdrawn")
+            case .pending: return ("clock.fill", Palette.accentInk, "Pending")
+            }
+        }()
         return HStack(spacing: 8) {
-            Image(systemName: approved ? "checkmark.circle.fill" : "xmark.circle.fill")
+            Image(systemName: symbol)
                 .font(.system(size: 12))
-                .foregroundStyle(approved ? Palette.positive : .secondary)
+                .foregroundStyle(tint)
             VStack(alignment: .leading, spacing: 1) {
-                Text(eval.headline)
+                Text(headline)
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
                 Text("\(proposal.displayAgentName) · \((proposal.resolvedAt ?? proposal.createdAt).formatted(.relative(presentation: .named)))")
@@ -749,11 +868,11 @@ struct AgentAccessPopover: View {
                     .foregroundStyle(.tertiary)
             }
             Spacer(minLength: 4)
-            Text(approved ? "Approved" : "Rejected")
+            Text(statusLabel)
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(approved ? Palette.positive : .secondary)
+                .foregroundStyle(tint)
                 .padding(.horizontal, 6).padding(.vertical, 2)
-                .background(Capsule().fill((approved ? Palette.positive : Color.secondary).opacity(0.14)))
+                .background(Capsule().fill(tint.opacity(0.14)))
         }
         .padding(.horizontal, 9).padding(.vertical, 6)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Palette.raised.opacity(0.65)))

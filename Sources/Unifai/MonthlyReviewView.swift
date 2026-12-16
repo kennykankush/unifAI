@@ -18,9 +18,12 @@ struct MonthlyReviewView: View {
     private var review: MonthlyReview { MonthlyReview(state: store.state, month: month, rates: store.rates) }
     private var unconfirmedRecords: [PaymentRecord] {
         let interval = review.month
-        return store.state.payments
+        return store.state.activePayments
             .filter { $0.autoRecorded && $0.paidAt >= interval.start && $0.paidAt < interval.end }
             .sorted { $0.paidAt < $1.paidAt }
+    }
+    private var bulkConfirmableRecords: [PaymentRecord] {
+        unconfirmedRecords.filter { $0.detection?.lowerBound != true }
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
@@ -96,11 +99,12 @@ struct MonthlyReviewView: View {
                                 .buttonStyle(PillButtonStyle(compact: true))
                             Button { showingImport = true } label: { Label("Paste / Import CSV", systemImage: "square.and.arrow.down") }
                                 .buttonStyle(PillButtonStyle(kind: .primary, compact: true))
-                            if unconfirmedRecords.count > 1 {
-                                Button("Confirm All (\(unconfirmedRecords.count))") {
-                                    do { try store.confirmPayments(Set(unconfirmedRecords.map(\.id))) }
+                            if bulkConfirmableRecords.count > 1 {
+                                Button("Confirm All (\(bulkConfirmableRecords.count))") {
+                                    do { try store.confirmPayments(Set(bulkConfirmableRecords.map(\.id))) }
                                     catch { self.error = error.localizedDescription }
                                 }.buttonStyle(PillButtonStyle(compact: true))
+                                    .help("Confirms non-lower-bound auto entries. Balance-detected lower-bound estimates still need a receipt or per-row confirmation.")
                             }
                         }
                         if unconfirmedRecords.isEmpty {
@@ -111,8 +115,11 @@ struct MonthlyReviewView: View {
                                 HStack(spacing: 10) {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(record.description).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                                        Text("\(record.paidAt.formatted(date: .abbreviated, time: .omitted)) · \(record.estimated == true ? "Estimate" : "Auto renewal")")
-                                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                                        let kindLabel = record.detection?.lowerBound == true
+                                            ? "Lower-bound estimate · needs receipt"
+                                            : (record.estimated == true ? "Estimate" : "Auto renewal")
+                                        Text("\(record.paidAt.formatted(date: .abbreviated, time: .omitted)) · \(kindLabel)")
+                                            .font(.system(size: 11)).foregroundStyle(record.detection?.lowerBound == true ? Palette.warning : .secondary)
                                     }
                                     Spacer()
                                     Text(record.money.plainText).font(.system(size: 13, weight: .semibold)).monospacedDigit()

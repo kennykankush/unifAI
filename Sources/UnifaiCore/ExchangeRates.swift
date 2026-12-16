@@ -79,8 +79,21 @@ public struct RateStore {
     public init(directory: URL) { file = directory.appendingPathComponent("exchange-rates.json") }
     public func load() -> RateTable? { (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode(RateTable.self, from: $0) } }
     public func save(_ table: RateTable) throws {
-        try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(table).write(to: file, options: .atomic)
+        let dir = file.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let data = try JSONEncoder().encode(table)
+        let tmp = dir.appendingPathComponent(".\(UUID().uuidString).rates.tmp")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        guard FileManager.default.createFile(atPath: tmp.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw ValidationError.message("Could not create private exchange-rate file.")
+        }
+        try data.write(to: tmp)
+        if FileManager.default.fileExists(atPath: file.path) {
+            _ = try FileManager.default.replaceItemAt(file, withItemAt: tmp)
+        } else {
+            try FileManager.default.moveItem(at: tmp, to: file)
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
     }
 }
 
@@ -89,7 +102,7 @@ public extension PersistentState {
     /// currency the table cannot convert are returned in `unconverted`.
     func payments(in target: String, rates: RateTable) -> (converted: [PaymentRecord], unconverted: [PaymentRecord]) {
         var converted: [PaymentRecord] = [], unconverted: [PaymentRecord] = []
-        for payment in payments {
+        for payment in payments where !payment.isVoided {
             if let money = rates.convert(payment.money, to: target, on: payment.paidAt) {
                 var copy = payment; copy.money = money; converted.append(copy)
             } else { unconverted.append(payment) }

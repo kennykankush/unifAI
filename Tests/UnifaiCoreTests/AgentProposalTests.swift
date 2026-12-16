@@ -44,19 +44,28 @@ final class AgentProposalTests: XCTestCase {
         let attrs = try FileManager.default.attributesOfItem(atPath: files[0].path)
         XCTAssertEqual((attrs[.posixPermissions] as? NSNumber)?.intValue, 0o600)
 
-        // Retry with same key (different casing/whitespace) returns existing pending proposal without duplicating
+        // Retry with same key (different casing/whitespace) and identical action returns existing pending proposal without duplicating
         let p2 = AgentProposal(
             idempotencyKey: "  XDEV-TOPUP-2026-12-04 ",
             sourceAgent: "antigravity",
             createdAt: now.addingTimeInterval(30),
-            action: .recordPayment(accountID: nil, description: "Retry", kind: .topUp, money: Money(10, "USD"), paidAt: now, reference: "REF-1")
+            action: .recordPayment(accountID: nil, description: "Grok API credits", kind: .topUp, money: Money(10, "USD"), paidAt: now, reference: "REF-1")
         )
         let second = try outbox.enqueue(p2)
         XCTAssertTrue(second.deduplicated)
         XCTAssertEqual(second.proposal.id, first.proposal.id)
         XCTAssertEqual(outbox.loadPending().count, 1)
 
-        // After archiving, retrying the same idempotencyKey still deduplicates against history
+        // F-009: Reusing the same idempotencyKey with a DIFFERENT action must raise an explicit conflict error
+        let conflicting = AgentProposal(
+            idempotencyKey: "xdev-topup-2026-12-04",
+            sourceAgent: "antigravity",
+            createdAt: now.addingTimeInterval(45),
+            action: .recordPayment(accountID: nil, description: "Different payload", kind: .topUp, money: Money(25, "USD"), paidAt: now, reference: "REF-2")
+        )
+        XCTAssertThrowsError(try outbox.enqueue(conflicting))
+
+        // After archiving, retrying the same idempotencyKey with identical action still deduplicates against history
         try outbox.archive(first.proposal, status: .approved, now: now.addingTimeInterval(60))
         XCTAssertEqual(outbox.loadPending().count, 0)
         XCTAssertEqual(outbox.loadHistory().count, 1)
@@ -65,6 +74,7 @@ final class AgentProposalTests: XCTestCase {
         XCTAssertTrue(third.deduplicated)
         XCTAssertEqual(third.proposal.status, .approved)
         XCTAssertEqual(outbox.loadPending().count, 0)
+        XCTAssertThrowsError(try outbox.enqueue(conflicting))
     }
 
     func testProposalToolsNeverModifyStateJsonAndRejectInvalidPayloads() throws {

@@ -88,7 +88,7 @@ public struct MonthlyReview {
         month = interval
         key = Self.monthKey(date)
         budgetRecord = state.monthlyBudgetHistory?[key]
-        let currency = budgetRecord?.budget?.currency ?? state.displayCurrency ?? MonthlyStatement.mainCurrency(state.payments.filter { $0.paidAt >= interval.start && $0.paidAt < interval.end }.map(\.money.currency))
+        let currency = budgetRecord?.budget?.currency ?? state.displayCurrency ?? MonthlyStatement.mainCurrency(state.activePayments.filter { $0.paidAt >= interval.start && $0.paidAt < interval.end }.map(\.money.currency))
         breakdown = state.spendingBreakdown(in: currency, rates: rates, since: month.start, through: Date(timeIntervalSinceReferenceDate: month.end.timeIntervalSinceReferenceDate.nextDown), includeAccruing: false, now: now)
         let totals = Dictionary(grouping: breakdown.entries, by: { $0.original.currency })
         originalTotals = totals.keys.sorted().map { Money(totals[$0]!.reduce(0) { $0 + $1.original.amount }, $0) }

@@ -137,18 +137,20 @@ public enum TopUpWatch {
     /// Vercel gives a team $5 of free AI Gateway Credits before its first purchase and none after.
     static let vercelFreeCredit: Decimal = 5
 
-    public static func payments(old: BalanceSnapshot?, new: BalanceSnapshot, account: ConnectedAccount, recorded: [PaymentRecord], now: Date = .now) -> [PaymentRecord] {
+    public static func payments(old: BalanceSnapshot?, new: BalanceSnapshot, account: ConnectedAccount, recorded: [PaymentRecord],
+                                creditGrants: [CreditGrant] = [], now: Date = .now) -> [PaymentRecord] {
         func detail(_ snapshot: BalanceSnapshot, _ label: String) -> Money? { snapshot.details.first { $0.label == label }?.value }
         let name = Catalogue.integration(account.integrationID)?.name ?? account.label
         if account.integrationID == "vercel-ai-gateway", old.flatMap({ detail($0, "Credits added") }) == nil {
             // First reading with credits added: anything above the free credit was bought before connecting.
             // Proposed once as an Estimate, unless a top-up for this wallet is already recorded.
             guard let added = detail(new, "Credits added"), added.amount - vercelFreeCredit >= 1,
-                  !recorded.contains(where: { $0.accountID == account.id && $0.kind == .topUp }) else { return [] }
+                  !recorded.contains(where: { !$0.isVoided && $0.accountID == account.id && $0.kind == .topUp }) else { return [] }
             let credits = Money((added.amount - vercelFreeCredit).rounded2, added.currency)
             var record = PaymentRecord(accountID: account.id, description: "\(name) credits \(credits.amountText) (detected)", kind: .topUp, money: credits,
                                        paidAt: now, reference: "DETECTED-\(account.integrationID.uppercased())-\(Int(now.timeIntervalSince1970))")
             record.estimated = true
+            record.verificationState = .estimate
             return [record]
         }
         guard let old else { return [] }
@@ -203,22 +205,33 @@ public enum TopUpWatch {
         default: break
         }
         guard let found else { return [] }
-        // Only a receipt recorded within this observation interval can explain this increase.
+        // Only a receipt or non-cash credit grant recorded within this observation interval can explain this increase.
         // An earlier detected purchase (even after confirmation) must never swallow a new one.
         let logged = recorded.filter {
-            $0.accountID == account.id && $0.kind == .topUp && $0.money.currency == found.charge.currency
+            !$0.isVoided && $0.accountID == account.id && $0.kind == .topUp && $0.money.currency == found.charge.currency
                 && !$0.autoRecorded && $0.detection == nil && !$0.reference.hasPrefix("DETECTED-")
                 && $0.sourceReference?.hasPrefix("DETECTED-") != true
                 && $0.paidAt > old.observedAt && $0.paidAt <= new.observedAt
                 && $0.money.amount >= found.credits.amount
         }
         if logged.count == 1 { return [] }
+        let grantExplains = creditGrants.contains {
+            guard !$0.isVoided, $0.accountID == account.id,
+                  $0.money.currency == found.credits.currency,
+                  $0.money.amount >= found.credits.amount else { return false }
+            let inExactInterval = $0.grantedAt > old.observedAt && $0.grantedAt <= new.observedAt
+            let onSameDay = Calendar.current.isDate($0.grantedAt, inSameDayAs: new.observedAt) && $0.grantedAt <= new.observedAt
+            return inExactInterval || onSameDay
+        }
+        if grantExplains { return [] }
+        let isLowerBound = ["deepseek", "x-api", "kimi", "fal"].contains(account.integrationID)
         var record = PaymentRecord(accountID: account.id, description: found.description, kind: .topUp, money: found.charge, paidAt: now,
                                    reference: "DETECTED-\(account.integrationID.uppercased())-\(Int(now.timeIntervalSince1970))")
         record.estimated = true
+        record.verificationState = isLowerBound ? .lowerBoundEstimate : .estimate
         if let before = detail(old, evidenceLabel), let after = detail(new, evidenceLabel) {
             record.detection = TopUpEvidence(before: before, after: after, observedFrom: old.observedAt,
-                                             observedThrough: new.observedAt, lowerBound: ["deepseek", "x-api", "kimi", "fal"].contains(account.integrationID))
+                                             observedThrough: new.observedAt, lowerBound: isLowerBound)
         }
         return [record]
     }

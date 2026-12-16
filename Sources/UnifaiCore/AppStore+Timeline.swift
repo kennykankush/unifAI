@@ -153,7 +153,7 @@ public extension AppStore {
     // MARK: Close the month
 
     /// Auto renewals and usage estimates still waiting for a receipt, oldest first.
-    var unconfirmedPayments: [PaymentRecord] { state.payments.filter(\.autoRecorded).sorted { $0.paidAt < $1.paidAt } }
+    var unconfirmedPayments: [PaymentRecord] { state.payments.filter { !$0.isVoided && $0.autoRecorded }.sorted { $0.paidAt < $1.paidAt } }
 }
 
 public extension PersistentState {
@@ -189,7 +189,7 @@ public extension PersistentState {
         let calendar = Calendar.current
         let interval = calendar.dateInterval(of: .month, for: month) ?? DateInterval(start: month, duration: 0)
         let monthTitle = interval.start.formatted(.dateTime.month(.wide).year())
-        let monthPayments = payments.filter { $0.paidAt >= interval.start && $0.paidAt < interval.end }
+        let monthPayments = activePayments.filter { $0.paidAt >= interval.start && $0.paidAt < interval.end }
         let unconfirmed = monthPayments.filter(\.autoRecorded).sorted { $0.paidAt < $1.paidAt }
         let confirmedAccountIDs = Set(monthPayments.filter { !$0.autoRecorded }.compactMap(\.accountID))
         let missingPlans = subscriptions.filter { plan in

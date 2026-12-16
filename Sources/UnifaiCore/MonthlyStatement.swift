@@ -16,7 +16,7 @@ public struct MonthlyStatement {
         let interval = calendar.dateInterval(of: .month, for: date) ?? DateInterval(start: date, duration: 0)
         month = interval
         converts = state.displayCurrency != nil
-        let currency = state.displayCurrency ?? Self.mainCurrency(state.payments.filter { $0.paidAt >= interval.start && $0.paidAt < interval.end }.map(\.money.currency))
+        let currency = state.displayCurrency ?? Self.mainCurrency(state.activePayments.filter { $0.paidAt >= interval.start && $0.paidAt < interval.end }.map(\.money.currency))
         breakdown = state.spendingBreakdown(in: currency, rates: rates, since: interval.start, through: Date(timeIntervalSinceReferenceDate: interval.end.timeIntervalSinceReferenceDate.nextDown), now: now)
         var totals: [String: Decimal] = [:]
         for entry in breakdown.entries { totals[entry.original.currency, default: 0] += entry.original.amount }
@@ -26,7 +26,7 @@ public struct MonthlyStatement {
     /// Months that have at least one payment, newest first, always including the current month.
     public static func months(_ state: PersistentState, now: Date = .now) -> [Date] {
         let calendar = Calendar.current
-        let starts = Set(state.payments.compactMap { calendar.dateInterval(of: .month, for: $0.paidAt)?.start }
+        let starts = Set(state.activePayments.compactMap { calendar.dateInterval(of: .month, for: $0.paidAt)?.start }
                          + [calendar.dateInterval(of: .month, for: now)?.start].compactMap { $0 })
         return starts.filter { $0 <= now }.sorted(by: >)
     }

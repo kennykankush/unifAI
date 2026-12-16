@@ -215,7 +215,7 @@ public extension PersistentState {
         try change { next in
             let accountID: UUID, paymentID: UUID
             if let existingPaymentID {
-                guard let payment = next.payments.first(where: { $0.id == existingPaymentID }), let owner = payment.accountID,
+                guard let payment = next.payments.first(where: { $0.id == existingPaymentID && !$0.isVoided }), let owner = payment.accountID,
                       next.accounts.contains(where: { $0.id == owner }), payment.kind != .refund else {
                     throw ValidationError.message("Choose an existing non-refund payment assigned to a wallet.")
                 }

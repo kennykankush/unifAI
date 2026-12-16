@@ -77,7 +77,7 @@ struct MCPActivityView: View {
                                 Text("Most used: \(top.key) · \(top.value) calls").font(.caption).textSelection(.enabled)
                             }
                             ForEach(service.purchases) { bought in
-                                let payment = store.state.payments.first { $0.id == bought.paymentID }
+                                let payment = store.state.activePayments.first { $0.id == bought.paymentID }
                                 VStack(alignment: .leading, spacing: 5) {
                                     Text("\(bought.plan.rawValue) · subscribed \(bought.startedAt.formatted(date: .abbreviated, time: .omitted))")
                                     Text(payment.map { "Linked payment: \($0.money.plainText) · \($0.paidAt.formatted(date: .abbreviated, time: .omitted))" } ?? "Linked payment is no longer available")
@@ -121,7 +121,7 @@ struct MCPSubscriptionEditor: View {
         _server = State(initialValue: server ?? "")
         _name = State(initialValue: server == "refero" ? "Refero" : server ?? "")
     }
-    private var payments: [PaymentRecord] { store.state.payments.filter { $0.accountID != nil && $0.kind != .refund }.sorted { $0.paidAt > $1.paidAt } }
+    private var payments: [PaymentRecord] { store.state.activePayments.filter { $0.accountID != nil && $0.kind != .refund }.sorted { $0.paidAt > $1.paidAt } }
     var body: some View {
         EditorFrame(title: "Which MCP did you subscribe to?", saveLabel: existing ? "Link Purchase" : "Record Purchase", error: error, save: save) {
             Section {

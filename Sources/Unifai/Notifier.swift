@@ -6,6 +6,9 @@ import UnifaiCore
 /// state on this Mac; nothing is sent anywhere. Each alert fires once per transition.
 @MainActor final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     static let shared = Notifier()
+    nonisolated static let proposalCategoryID = "UNIFAI_PROPOSAL_CATEGORY"
+    nonisolated static let approveProposalActionID = "APPROVE_PROPOSAL"
+    nonisolated static let rejectProposalActionID = "REJECT_PROPOSAL"
     private let defaults = UserDefaults.standard
     private var knownErrors: Set<UUID>?
     private var pendingMonthReviews = Set<String>()
@@ -26,6 +29,15 @@ import UnifaiCore
     func start() {
         guard !AppRuntime.fixtureMode else { return }
         center.delegate = self
+        let approveAction = UNNotificationAction(identifier: Self.approveProposalActionID, title: "Approve", options: [])
+        let rejectAction = UNNotificationAction(identifier: Self.rejectProposalActionID, title: "Reject", options: [.destructive])
+        let proposalCategory = UNNotificationCategory(
+            identifier: Self.proposalCategoryID,
+            actions: [approveAction, rejectAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        center.setNotificationCategories([proposalCategory])
         center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
 
@@ -35,6 +47,29 @@ import UnifaiCore
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
         let userInfo = response.notification.request.content.userInfo
+        if let rawID = userInfo["proposalID"] as? String, let proposalID = UUID(uuidString: rawID) {
+            if response.actionIdentifier == Self.approveProposalActionID {
+                await MainActor.run {
+                    if let store = AppRuntime.store {
+                        do {
+                            _ = try store.approveProposal(proposalID)
+                        } catch {
+                            store.notice = error.localizedDescription
+                            AppRuntime.openMain?()
+                            AppRuntime.openReviewDock?()
+                            NSApp.activate(ignoringOtherApps: true)
+                        }
+                    }
+                }
+                return
+            }
+            if response.actionIdentifier == Self.rejectProposalActionID {
+                await MainActor.run {
+                    try? AppRuntime.store?.rejectProposal(proposalID)
+                }
+                return
+            }
+        }
         if (userInfo["openReviewDock"] as? Bool) == true {
             await MainActor.run {
                 AppRuntime.openMain?()
@@ -223,7 +258,7 @@ import UnifaiCore
         post("recorded-\(payments[0].id)", title: "Renewal recorded", body: "\(list). Marked Auto until a receipt confirms it.")
     }
 
-    /// Fires a local macOS notification once per newly queued agent proposal so the user can review it immediately.
+    /// Fires a local macOS notification with inline Approve / Reject buttons once per newly queued agent proposal.
     func notifyNewProposals(_ store: AppStore) {
         guard enabled, !AppRuntime.fixtureMode, !store.pendingProposals.isEmpty else { return }
         var sent = Set(defaults.stringArray(forKey: "notifiedAgentProposals") ?? [])
@@ -236,14 +271,35 @@ import UnifaiCore
             let eval = store.evaluateProposal(proposal)
             let content = UNMutableNotificationContent()
             content.title = "\(proposal.displayAgentName) proposed a change"
-            content.body = eval.headline
+            let deltaNote: String = {
+                if eval.isZeroCash { return "0 cash impact" }
+                if eval.netCashDelta.isEmpty { return "" }
+                return eval.netCashDelta.map { m in
+                    let sign = m.amount >= 0 ? "+" : "−"
+                    return "\(sign)\(Money(abs(m.amount), m.currency).plainText)"
+                }.joined(separator: ", ")
+            }()
+            content.body = deltaNote.isEmpty ? eval.headline : "\(eval.headline) · \(deltaNote)"
             content.sound = .default
-            content.userInfo = ["openReviewDock": true]
+            content.categoryIdentifier = Self.proposalCategoryID
+            content.userInfo = ["openReviewDock": true, "proposalID": proposal.id.uuidString]
             center.add(UNNotificationRequest(identifier: "proposal-\(key)", content: content, trigger: nil))
         }
         if changed {
             defaults.set(Array(sent.sorted().suffix(300)), forKey: "notifiedAgentProposals")
         }
+    }
+
+    /// Subtle notification after `.metadataOnly` or `.autopilot` auto-applies proposals without blocking the user.
+    func notifyAutoApplied(_ proposals: [AgentProposal], store: AppStore) {
+        guard enabled, !AppRuntime.fixtureMode, !proposals.isEmpty else { return }
+        let titles = proposals.prefix(2).map { $0.resolvedHeadline ?? store.evaluateProposal($0).headline }.joined(separator: "; ")
+        let extra = proposals.count > 2 ? " (+\(proposals.count - 2) more)" : ""
+        let content = UNMutableNotificationContent()
+        content.title = proposals.count == 1 ? "Auto-applied agent update" : "Auto-applied \(proposals.count) agent updates"
+        content.body = titles + extra
+        content.userInfo = ["openReviewDock": false]
+        center.add(UNNotificationRequest(identifier: "auto-applied-\(proposals[0].id.uuidString)", content: content, trigger: nil))
     }
 
     private func name(_ account: ConnectedAccount) -> String {

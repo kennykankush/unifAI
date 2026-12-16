@@ -433,7 +433,7 @@ struct MenuPanel: View {
     let fixtureMode: Bool
     var body: some View {
         let combined = store.state.displayCurrency.flatMap { target in store.rates.map { Ledger.paidTotals(store.state.payments(in: target, rates: $0).converted) } }
-        let totals = combined ?? Ledger.paidTotals(store.state.payments)
+        let totals = combined ?? Ledger.paidTotals(store.state.activePayments)
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 AppMark(size: 24)
@@ -566,7 +566,7 @@ struct MenuPanel: View {
     /// Menu bar text: this month's spend (with pay-as-you-go usage) and Codex's weekly usage when connected.
     private func updateTitle() {
         guard let store, let button = statusItem.button else { return }
-        let currency = store.state.monthlyBudget?.currency ?? store.state.displayCurrency ?? SpendSeries.currencies(store.state.payments).first
+        let currency = store.state.monthlyBudget?.currency ?? store.state.displayCurrency ?? SpendSeries.currencies(store.state.activePayments).first
         var parts: [String] = []
         if let currency {
             let spent = store.state.monthToDateSpend(in: currency, rates: store.rates, includeAccruing: true).spent

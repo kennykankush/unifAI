@@ -21,6 +21,7 @@ public enum AgentReport {
 
     public struct Balance: Codable, Equatable {
         public var accountID: String
+        public var handle: String
         public var provider: String
         public var providerID: String
         public var label: String
@@ -52,7 +53,10 @@ public enum AgentReport {
     public struct Payment: Codable, Equatable {
         public var id: String
         public var accountID: String?
+        public var scheduleID: String?
         public var status: String
+        public var verificationState: String
+        public var needsReceiptVerification: Bool?
         public var description: String
         public var kind: String
         public var amount: Amount
@@ -61,6 +65,8 @@ public enum AgentReport {
         public var account: String?
         public var reference: String?
         public var autoRecorded: Bool
+        public var voidedAt: Date?
+        public var changeGroupID: String?
     }
 
     public struct Spending: Codable, Equatable {
@@ -76,10 +82,17 @@ public enum AgentReport {
     }
 
     public struct Renewal: Codable, Equatable {
+        public var scheduleID: String
+        public var accountID: String?
+        public var accountHandle: String?
         public var name: String
         public var expected: Amount
         public var cadence: String
+        public var status: String
+        public var autoRecord: Bool
         public var nextRenewal: Date
+        public var endsOn: Date?
+        public var billingAnchorDay: Int?
         public var daysUntil: Int
         public var overdue: Bool
         public var account: String?
@@ -113,7 +126,7 @@ public enum AgentReport {
     static func matches(_ account: ConnectedAccount, _ filter: String?) -> Bool {
         guard let filter = filter?.trimmingCharacters(in: .whitespaces), !filter.isEmpty else { return true }
         let name = Catalogue.integration(account.integrationID)?.name ?? ""
-        let fields = [account.integrationID, name, account.label, account.billingScope,
+        let fields = [account.id.uuidString, account.canonicalHandle, account.integrationID, name, account.label, account.billingScope,
                       account.loginIdentity ?? "", account.loginMethod ?? "",
                       account.billingPlatform ?? "", account.billingIdentity ?? ""] + account.effectiveTags
         return fields.contains { $0.localizedCaseInsensitiveContains(filter) }
@@ -128,6 +141,7 @@ public enum AgentReport {
             else if snapshot!.isStale(at: now) { note = "Reading is older than one hour. Refresh in the Unifai app for a current value." }
             return Balance(
                 accountID: account.id.uuidString,
+                handle: account.canonicalHandle,
                 provider: Catalogue.integration(account.integrationID)?.name ?? account.integrationID,
                 providerID: account.integrationID,
                 label: account.label,
@@ -294,60 +308,81 @@ public enum AgentReport {
         }
     }
 
-    static func converted(_ state: PersistentState, rates: RateTable?, since: Date? = nil) -> (Amount?, String?) {
+    static func converted(_ state: PersistentState, rates: RateTable?, since: Date? = nil, now: Date = .now) -> (Amount?, String?) {
         guard let target = state.displayCurrency, let rates else { return (nil, nil) }
         var scoped = state
         if let since { scoped.payments = state.payments.filter { $0.paidAt >= since } }
         let result = scoped.payments(in: target, rates: rates)
-        guard let total = Ledger.paidTotals(result.converted).first else { return (nil, nil) }
+        guard let total = Ledger.paidTotals(result.converted, through: now).first else { return (nil, nil) }
         var note = "Every payment converted to \(target) at the European Central Bank reference rate for its date. Approximate: card issuers use their own rates. Recorded amounts are unchanged."
         if !result.unconverted.isEmpty { note += " \(result.unconverted.count) payment(s) in currencies without a reference rate are excluded." }
         return (Amount(total), note)
     }
 
-    public static func spending(_ state: PersistentState, since: Date? = nil, limit: Int = 20, rates: RateTable? = nil) -> Spending {
-        let converted = converted(state, rates: rates, since: since)
-        let records = state.payments.filter { since == nil || $0.paidAt >= since! }.sorted { $0.paidAt > $1.paidAt }
+    public static func spending(_ state: PersistentState, since: Date? = nil, limit: Int = 20, rates: RateTable? = nil, now: Date = .now) -> Spending {
+        let converted = converted(state, rates: rates, since: since, now: now)
+        let records = state.activePayments.filter { $0.paidAt <= now && (since == nil || $0.paidAt >= since!) }.sorted { $0.paidAt > $1.paidAt }
         return Spending(
-            paidTotals: Ledger.paidTotals(state.payments, since: since).map(Amount.init),
+            paidTotals: Ledger.paidTotals(state.activePayments, since: since, through: now).map(Amount.init),
             paidTotalConverted: converted.0,
             conversionNote: converted.1,
             since: since ?? state.coverageStart,
             coverage: state.coverageDescription,
             historyConfirmedComplete: state.historyCoverage?.completeForPeriod == true,
             payments: records.prefix(max(0, limit)).map { record in
-                Payment(id: record.id.uuidString, accountID: record.accountID?.uuidString,
-                        status: record.estimated == true ? "estimate" : record.scheduleID != nil ? "automatic" : "confirmed",
-                        description: record.description, kind: record.kind.rawValue, amount: Amount(record.money),
-                        signedAmount: record.kind == .refund ? "-\(record.money.amount)" : "\(record.money.amount)",
-                        paidAt: record.paidAt, account: accountName(state, record.accountID),
-                        reference: record.reference.isEmpty ? nil : record.reference, autoRecorded: record.autoRecorded)
+                let unresolvedLB = record.isUnresolvedLowerBoundDetection && record.verificationState != .userVerifiedAmount
+                let status = (record.estimated == true || unresolvedLB) ? "estimate" : record.scheduleID != nil ? "automatic" : "confirmed"
+                return Payment(id: record.id.uuidString, accountID: record.accountID?.uuidString,
+                               scheduleID: record.effectiveScheduleID?.uuidString,
+                               status: status,
+                               verificationState: record.effectiveVerificationState.rawValue,
+                               needsReceiptVerification: record.isUnresolvedLowerBoundDetection ? true : nil,
+                               description: record.description, kind: record.kind.rawValue, amount: Amount(record.money),
+                               signedAmount: record.kind == .refund ? "-\(record.money.amount)" : "\(record.money.amount)",
+                               paidAt: record.paidAt, account: accountName(state, record.accountID),
+                               reference: record.reference.isEmpty ? nil : record.reference, autoRecorded: record.autoRecorded,
+                               voidedAt: record.voidedAt, changeGroupID: record.changeGroupID?.uuidString)
             },
-            note: "Recorded payments include confirmed entries, detected estimates and automatic renewals. Check status before calling a charge confirmed. Refunds are subtracted. Not a lifetime total unless history is confirmed complete.")
+            note: "Recorded payments include confirmed entries, detected estimates and automatic renewals. Voided entries and non-cash credit grants are excluded. Check status and verificationState before calling a charge confirmed. Refunds are subtracted. Not a lifetime total unless history is confirmed complete.")
     }
 
-    public static func renewals(_ state: PersistentState, withinDays: Int? = nil, now: Date = .now) -> [Renewal] {
+    public static func renewals(_ state: PersistentState, withinDays: Int? = nil, includePaused: Bool = true, now: Date = .now) -> [Renewal] {
         let today = Calendar.current.startOfDay(for: now)
-        return state.subscriptions.filter { $0.willRenew(at: now) }.sorted { $0.nextRenewal < $1.nextRenewal }.compactMap { schedule in
+        let filtered = state.subscriptions.filter { schedule in
+            if withinDays != nil { return schedule.willRenew(at: now) }
+            return includePaused || schedule.willRenew(at: now)
+        }
+        let sorted = filtered.sorted { a, b in
+            let aActive = !a.isPaused(at: now)
+            let bActive = !b.isPaused(at: now)
+            if aActive != bActive { return aActive && !bActive }
+            return a.nextRenewal < b.nextRenewal
+        }
+        return sorted.compactMap { schedule in
             let days = Calendar.current.dateComponents([.day], from: today, to: Calendar.current.startOfDay(for: schedule.nextRenewal)).day ?? 0
             if let withinDays, days > withinDays { return nil }
-            return Renewal(name: schedule.name, expected: Amount(schedule.price), cadence: schedule.cadence.rawValue,
-                           nextRenewal: schedule.nextRenewal, daysUntil: days, overdue: days < 0, account: accountName(state, schedule.accountID))
+            let statusStr = schedule.isPaused(at: now) ? "paused" : schedule.isCancelling(at: now) ? "cancelling" : "active"
+            let acctHandle = schedule.accountID.flatMap { id in state.accounts.first { $0.id == id }?.canonicalHandle }
+            return Renewal(scheduleID: schedule.id.uuidString, accountID: schedule.accountID?.uuidString, accountHandle: acctHandle,
+                           name: schedule.name, expected: Amount(schedule.price), cadence: schedule.cadence.rawValue,
+                           status: statusStr, autoRecord: schedule.recordsAutomatically,
+                           nextRenewal: schedule.nextRenewal, endsOn: schedule.endsOn, billingAnchorDay: schedule.billingAnchorDay,
+                           daysUntil: days, overdue: !schedule.isPaused(at: now) && days < 0, account: accountName(state, schedule.accountID))
         }
     }
 
     public static func overview(_ state: PersistentState, now: Date = .now, rates: RateTable? = nil) -> Overview {
         let balances = balances(state, now: now)
-        let converted = converted(state, rates: rates)
+        let converted = converted(state, rates: rates, now: now)
         return Overview(
             generatedAt: now,
             balances: balances,
-            paidTotals: Ledger.paidTotals(state.payments).map(Amount.init),
+            paidTotals: Ledger.paidTotals(state.activePayments, through: now).map(Amount.init),
             paidTotalConverted: converted.0,
             conversionNote: converted.1,
             paymentCoverage: state.coverageDescription,
             totalSpentIncludingAccruing: {
-                var totals = Dictionary(Ledger.paidTotals(state.payments).map { ($0.currency, $0.amount) }, uniquingKeysWith: +)
+                var totals = Dictionary(Ledger.paidTotals(state.activePayments, through: now).map { ($0.currency, $0.amount) }, uniquingKeysWith: +)
                 for item in state.accruingThisMonth(now: now) { totals[item.amount.currency, default: 0] += item.amount.amount }
                 return totals.keys.sorted().map { Amount(Money(totals[$0]!.rounded2, $0)) }
             }(),

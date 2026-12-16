@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 public extension Decimal {
     /// Rounded half-up to cents.
@@ -348,6 +349,14 @@ public struct ConnectedAccount: Codable, Identifiable, Hashable {
         case .allowance, .subscription, .none: return BillingRail.directStripe.rawValue
         }
     }
+    /// Stable human-readable handle for agentic addressing, e.g. "x-api:personal" or "gemini-consumer:work".
+    public var canonicalHandle: String {
+        let slug = label.trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .replacingOccurrences(of: #"[^a-z0-9]+"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return slug.isEmpty ? integrationID.lowercased() : "\(integrationID.lowercased()):\(slug)"
+    }
 }
 
 public extension ConnectedAccount {
@@ -370,6 +379,15 @@ public enum PaymentKind: String, Codable, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
+public enum PaymentVerificationState: String, Codable, Hashable {
+    case confirmed = "confirmed"
+    case userVerifiedAmount = "user_verified_amount"
+    case receiptMatched = "receipt_matched"
+    case autoScheduled = "auto_scheduled"
+    case estimate = "estimate"
+    case lowerBoundEstimate = "lower_bound_estimate"
+}
+
 public struct PaymentRecord: Codable, Identifiable, Hashable {
     public var id: UUID
     public var accountID: UUID?
@@ -381,16 +399,98 @@ public struct PaymentRecord: Codable, Identifiable, Hashable {
     public var createdAt: Date
     /// Set when a schedule recorded this renewal automatically; cleared once confirmed by a receipt or by hand.
     public var scheduleID: UUID?
-    /// Recorded by Unifai from a pay-as-you-go wallet's last usage reading at period end.
+    /// Recorded by Unifai from a pay-as-you-go wallet's last usage reading or detected top-up.
     public var estimated: Bool?
     /// Kept after confirmation so the original observation remains inspectable.
     public var detection: TopUpEvidence?
     public var confirmedAt: Date?
     public var sourceReference: String?
-    public var autoRecorded: Bool { scheduleID != nil || estimated == true }
+    /// Reversible soft-void timestamp. Voided entries are excluded from all cash totals and reports.
+    public var voidedAt: Date?
+    public var voidReason: String?
+    /// Provenance links when a real receipt supersedes an estimate or manual placeholder.
+    public var supersededByPaymentID: UUID?
+    public var supersedesPaymentID: UUID?
+    /// Groups compound transactions (such as a mid-cycle plan upgrade charge + proration refund).
+    public var changeGroupID: UUID?
+    /// Explicit verification lifecycle state (optional for schema-1 backward compatibility).
+    public var verificationState: PaymentVerificationState?
+    /// Retained schedule link even after confirmation so agents can trace payments back to subscriptions.
+    public var linkedScheduleID: UUID?
+
+    public var isVoided: Bool { voidedAt != nil }
+    public var autoRecorded: Bool { !isVoided && (scheduleID != nil || estimated == true) }
+    /// True when this record originated from a lower-bound balance jump and has not yet been replaced by a receipt.
+    public var isUnresolvedLowerBoundDetection: Bool {
+        guard !isVoided else { return false }
+        if verificationState == .receiptMatched || verificationState == .userVerifiedAmount { return false }
+        if verificationState == .lowerBoundEstimate { return true }
+        return detection?.lowerBound == true && reference.hasPrefix("DETECTED-")
+    }
+    /// True when a real imported receipt is eligible to replace this entry 1-to-1.
+    public var isReconcilable: Bool {
+        guard !isVoided else { return false }
+        return autoRecorded || isUnresolvedLowerBoundDetection
+    }
+    public var effectiveScheduleID: UUID? { scheduleID ?? linkedScheduleID }
+    public var effectiveVerificationState: PaymentVerificationState {
+        if let verificationState { return verificationState }
+        if estimated == true {
+            return detection?.lowerBound == true ? .lowerBoundEstimate : .estimate
+        }
+        if scheduleID != nil { return .autoScheduled }
+        if isUnresolvedLowerBoundDetection { return .lowerBoundEstimate }
+        if sourceReference != nil { return .receiptMatched }
+        return .confirmed
+    }
     public init(id: UUID = UUID(), accountID: UUID? = nil, description: String, kind: PaymentKind, money: Money, paidAt: Date, reference: String = "", scheduleID: UUID? = nil) {
         self.id = id; self.accountID = accountID; self.description = description; self.kind = kind
         self.money = money; self.paidAt = paidAt; self.reference = reference; self.createdAt = .now; self.scheduleID = scheduleID
+        self.linkedScheduleID = scheduleID
+    }
+}
+
+/// Non-cash promotional credits, vouchers, or grants kept strictly separate from cash payments.
+public struct CreditGrant: Codable, Identifiable, Hashable {
+    public var id: UUID
+    public var accountID: UUID?
+    public var description: String
+    public var money: Money
+    public var grantedAt: Date
+    public var expiresAt: Date?
+    public var source: String
+    public var reference: String
+    public var notes: String?
+    public var createdAt: Date
+    public var voidedAt: Date?
+    public var isVoided: Bool { voidedAt != nil }
+    public init(id: UUID = UUID(), accountID: UUID? = nil, description: String, money: Money, grantedAt: Date = .now,
+                expiresAt: Date? = nil, source: String = "Promo / Voucher", reference: String = "", notes: String? = nil,
+                createdAt: Date = .now, voidedAt: Date? = nil) {
+        self.id = id; self.accountID = accountID; self.description = description; self.money = money
+        self.grantedAt = grantedAt; self.expiresAt = expiresAt; self.source = source
+        self.reference = reference; self.notes = notes; self.createdAt = createdAt; self.voidedAt = voidedAt
+    }
+}
+
+public enum AgentAutoApplyMode: String, Codable, CaseIterable, Identifiable {
+    case supervised = "supervised"
+    case metadataOnly = "metadata_only"
+    case autopilot = "autopilot"
+    public var id: String { rawValue }
+    public var title: String {
+        switch self {
+        case .supervised: return "Review every change"
+        case .metadataOnly: return "Auto-apply 0-cash metadata"
+        case .autopilot: return "English-to-Dashboard Autopilot"
+        }
+    }
+    public var detail: String {
+        switch self {
+        case .supervised: return "Every agent change waits for your click in the Review Dock or notification banner."
+        case .metadataOnly: return "Zero-cash edits (renames, wiring, tags, notes, budget, watchlist) apply automatically; cash changes still ask."
+        case .autopilot: return "Clean zero-warning changes within your safety cap apply automatically with a pre-commit backup snapshot; warnings, conflicts, or voids still ask."
+        }
     }
 }
 
@@ -435,13 +535,16 @@ public struct SubscriptionSchedule: Codable, Identifiable, Hashable {
     public var resumedAt: Date?
     /// Optional date until which a due/overdue check-in prompt is snoozed (grace period / card retry).
     public var snoozedUntil: Date?
+    /// Preserves the original day-of-month anchor (1–31) so Jan 31 -> Feb 28 -> Mar 31 never drifts permanently.
+    public var billingAnchorDay: Int?
     public var recordsAutomatically: Bool { autoRecord != false }
     public init(id: UUID = UUID(), accountID: UUID? = nil, name: String, price: Money, cadence: BillingCadence, nextRenewal: Date,
                 autoRecord: Bool = true, createdAt: Date = .now, status: SubscriptionStatus? = nil, endsOn: Date? = nil,
-                pausedAt: Date? = nil, resumedAt: Date? = nil, snoozedUntil: Date? = nil) {
+                pausedAt: Date? = nil, resumedAt: Date? = nil, snoozedUntil: Date? = nil, billingAnchorDay: Int? = nil) {
         self.id = id; self.accountID = accountID; self.name = name; self.price = price
         self.cadence = cadence; self.nextRenewal = nextRenewal; self.autoRecord = autoRecord; self.createdAt = createdAt
         self.status = status; self.endsOn = endsOn; self.pausedAt = pausedAt; self.resumedAt = resumedAt; self.snoozedUntil = snoozedUntil
+        self.billingAnchorDay = billingAnchorDay ?? Calendar.current.component(.day, from: nextRenewal)
     }
     public func effectiveStatus(at now: Date = .now) -> SubscriptionStatus {
         if status == .paused { return .paused }
@@ -461,7 +564,18 @@ public struct SubscriptionSchedule: Codable, Identifiable, Hashable {
         !isPaused(at: now) && !isStoppedByEndDate(nextRenewal)
     }
     public func advanced(from date: Date) -> Date {
-        Calendar.current.date(byAdding: cadence == .monthly ? .month : .year, value: 1, to: date) ?? date.addingTimeInterval(cadence == .monthly ? 30 * 86400 : 365 * 86400)
+        let cal = Calendar.current
+        guard let stepped = cal.date(byAdding: cadence == .monthly ? .month : .year, value: 1, to: date) else {
+            return date.addingTimeInterval(cadence == .monthly ? 30 * 86400 : 365 * 86400)
+        }
+        let anchor = billingAnchorDay ?? cal.component(.day, from: nextRenewal)
+        guard (1...31).contains(anchor),
+              let monthRange = cal.range(of: .day, in: .month, for: stepped) else {
+            return stepped
+        }
+        var comps = cal.dateComponents([.year, .month, .hour, .minute, .second], from: stepped)
+        comps.day = min(anchor, monthRange.count)
+        return cal.date(from: comps) ?? stepped
     }
 }
 
@@ -483,7 +597,7 @@ public enum RenewalDetector {
     public static func suggestions(_ state: PersistentState, now: Date = .now) -> [RenewalSuggestion] {
         let dismissed = Set(state.dismissedSuggestions ?? [])
         let scheduled = Set(state.subscriptions.compactMap(\.accountID))
-        let confirmed = state.payments.filter { $0.kind == .subscription && !$0.autoRecorded }
+        let confirmed = state.payments.filter { !$0.isVoided && $0.kind == .subscription && !$0.autoRecorded }
         let groups = Dictionary(grouping: confirmed) { "\($0.accountID?.uuidString ?? "none")|\($0.money.currency)" }
         var results: [RenewalSuggestion] = []
         for (key, group) in groups {
@@ -520,8 +634,15 @@ public enum RenewalDetector {
 public enum Ledger {
     public static func paidTotals(_ records: [PaymentRecord], since start: Date? = nil, through end: Date = .now) -> [Money] {
         var amounts: [String: Decimal] = [:]
-        for record in records where record.paidAt <= end && (start == nil || record.paidAt >= start!) {
+        for record in records where !record.isVoided && record.paidAt <= end && (start == nil || record.paidAt >= start!) {
             amounts[record.money.currency, default: 0] += record.kind == .refund ? -record.money.amount : record.money.amount
+        }
+        return amounts.keys.sorted().map { Money(amounts[$0]!, $0) }
+    }
+    public static func creditGrantTotals(_ grants: [CreditGrant], since start: Date? = nil, through end: Date = .now) -> [Money] {
+        var amounts: [String: Decimal] = [:]
+        for grant in grants where !grant.isVoided && grant.grantedAt <= end && (start == nil || grant.grantedAt >= start!) {
+            amounts[grant.money.currency, default: 0] += grant.money.amount
         }
         return amounts.keys.sorted().map { Money(amounts[$0]!, $0) }
     }
@@ -533,8 +654,24 @@ public enum Ledger {
         guard !record.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ValidationError.message("Give this payment a name.") }
         let reference = record.reference.trimmingCharacters(in: .whitespacesAndNewlines)
         if !reference.isEmpty && existing.contains(where: {
-            $0.id != record.id && $0.accountID == record.accountID && $0.reference.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(reference) == .orderedSame
+            !$0.isVoided && $0.id != record.id && $0.accountID == record.accountID && $0.reference.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(reference) == .orderedSame
         }) { throw ValidationError.message("This payment reference already exists for that account.") }
+    }
+    public static func validate(_ grant: CreditGrant, existing: [CreditGrant], now: Date = .now) throws {
+        guard grant.money.amount > 0, !grant.money.amount.isNaN, Money.validCurrency(grant.money.currency) else {
+            throw ValidationError.message("Enter a positive voucher/credit amount and a supported currency code.")
+        }
+        guard grant.grantedAt <= now else { throw ValidationError.message("A credit grant cannot have a future grant date.") }
+        if let exp = grant.expiresAt, exp < grant.grantedAt {
+            throw ValidationError.message("Expiry date must be on or after the grant date.")
+        }
+        guard !grant.description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw ValidationError.message("Give this credit grant a description.")
+        }
+        let reference = grant.reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !reference.isEmpty && existing.contains(where: {
+            !$0.isVoided && $0.id != grant.id && $0.accountID == grant.accountID && $0.reference.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(reference) == .orderedSame
+        }) { throw ValidationError.message("This credit grant reference already exists for that account.") }
     }
     public static func validate(_ schedule: SubscriptionSchedule) throws {
         guard schedule.price.amount > 0, !schedule.price.amount.isNaN, Money.validCurrency(schedule.price.currency),
@@ -635,6 +772,14 @@ public struct PersistentState: Codable, Equatable {
     public var modelsCheckedAt: Date?
     /// User-created custom stack tags shown as Tag Islands in the Account Graph.
     public var customTags: [String]?
+    /// Non-cash promotional credits and vouchers (strictly separate from cash payments).
+    public var creditGrants: [CreditGrant]?
+    /// Crash-safe ring buffer of proposal IDs already applied to state.json so archive failures can never double-post.
+    public var appliedProposalIDs: [UUID]?
+    /// User-controlled agentic trust tier (defaults to .supervised).
+    public var agentAutoApplyMode: AgentAutoApplyMode?
+    /// Per-changeset safety ceiling when agentAutoApplyMode == .autopilot (defaults to 100 USD).
+    public var agentAutoApplyCap: Money?
     public init() {}
 }
 
@@ -751,7 +896,43 @@ public enum SubscriptionWiringAdvisor {
 }
 
 public extension PersistentState {
-    var coverageStart: Date? { historyCoverage?.start ?? payments.map(\.paidAt).min() }
+    var activePayments: [PaymentRecord] { payments.filter { !$0.isVoided } }
+    var activeCreditGrants: [CreditGrant] { (creditGrants ?? []).filter { !$0.isVoided } }
+    var effectiveAutoApplyMode: AgentAutoApplyMode { agentAutoApplyMode ?? .supervised }
+    var effectiveAutoApplyCap: Money { agentAutoApplyCap ?? Money(100, displayCurrency ?? "USD") }
+
+    /// Deterministic SHA-256 hash scoped strictly to financial ledger fields (accounts identity/metadata,
+    /// payments, subscriptions, creditGrants). Completely immune to volatile background polling fields
+    /// (lastAttempt, snapshot, events, githubRequests, mcpScan).
+    var ledgerStateHash: String {
+        struct AccountDigest: Encodable {
+            let id: UUID; let integrationID: String; let label: String; let mode: ConnectionMode
+            let loginIdentity: String?; let billingPlatform: String?; let billingIdentity: String?; let tags: [String]?
+        }
+        struct DigestPayload: Encodable {
+            let accounts: [AccountDigest]
+            let payments: [PaymentRecord]
+            let subscriptions: [SubscriptionSchedule]
+            let creditGrants: [CreditGrant]
+        }
+        let payload = DigestPayload(
+            accounts: accounts.sorted { $0.id.uuidString < $1.id.uuidString }.map {
+                AccountDigest(id: $0.id, integrationID: $0.integrationID, label: $0.label, mode: $0.mode,
+                              loginIdentity: $0.loginIdentity, billingPlatform: $0.billingPlatform,
+                              billingIdentity: $0.billingIdentity, tags: $0.tags)
+            },
+            payments: payments.sorted { $0.id.uuidString < $1.id.uuidString },
+            subscriptions: subscriptions.sorted { $0.id.uuidString < $1.id.uuidString },
+            creditGrants: (creditGrants ?? []).sorted { $0.id.uuidString < $1.id.uuidString }
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = (try? encoder.encode(payload)) ?? Data()
+        return SHA256.hash(data: data).prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    var coverageStart: Date? { historyCoverage?.start ?? activePayments.map(\.paidAt).min() }
     var coverageDescription: String {
         guard let start = coverageStart else { return "No payment history recorded" }
         let status = historyCoverage?.completeForPeriod == true ? "Confirmed complete for this period" : "Partial history"
@@ -770,7 +951,7 @@ public extension PersistentState {
         for sub in subscriptions where Money.validCurrency(sub.price.currency) {
             counts[sub.price.currency.uppercased(), default: 0] += 2
         }
-        for pay in payments where Money.validCurrency(pay.money.currency) {
+        for pay in activePayments where Money.validCurrency(pay.money.currency) {
             counts[pay.money.currency.uppercased(), default: 0] += 1
         }
         if let top = counts.max(by: { $0.value == $1.value ? $0.key > $1.key : $0.value < $1.value })?.key {

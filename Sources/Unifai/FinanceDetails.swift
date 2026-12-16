@@ -247,15 +247,16 @@ struct ReceiptImportSheet: View {
 
             HStack {
                 if let plan = check.plan {
-                    Text(plan.summary.imported == 0
+                    let actionable = plan.summary.imported > 0 || plan.summary.enriched > 0 || plan.summary.superseded > 0
+                    Text(!actionable
                          ? "All rows are already recorded — nothing new to import."
-                         : "Ready: \(plan.summary.imported) to save (\(plan.summary.replaced) reconcile Auto/Estimate, \(plan.summary.imported - plan.summary.replaced) new), \(plan.summary.duplicates) skipped.")
+                         : "Ready: \(plan.summary.imported) to save (\(plan.summary.replaced) reconcile Auto/Estimate, \(plan.summary.added) new)\(plan.summary.enriched > 0 ? ", \(plan.summary.enriched) ref attached" : ""), \(plan.summary.duplicates) skipped.")
                         .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Import & Reconcile") { commit() }
                     .buttonStyle(PillButtonStyle(kind: .lime))
-                    .disabled(check.plan == nil || check.plan?.summary.imported == 0)
+                    .disabled(check.plan == nil || ((check.plan?.summary.imported ?? 0) == 0 && (check.plan?.summary.enriched ?? 0) == 0 && (check.plan?.summary.superseded ?? 0) == 0))
             }
         }
         .padding(24).frame(width: 780, height: 620).background(Palette.canvas).background(SheetChrome())
@@ -296,6 +297,9 @@ struct ReceiptImportSheet: View {
                                 if case .reconcile(let prevDesc, let prevMoney) = item.action {
                                     Text("Replaces Auto/Estimate: \(prevDesc) (\(prevMoney.plainText))")
                                         .font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.positive)
+                                } else if case .enrich(let ref) = item.action {
+                                    Text("Attaches receipt reference #\(ref) to existing manual entry")
+                                        .font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.positive)
                                 }
                             }
                             Spacer(minLength: 8)
@@ -304,6 +308,7 @@ struct ReceiptImportSheet: View {
                                 switch item.action {
                                 case .add: Chip(text: "New", tint: Palette.accentInk)
                                 case .reconcile: Chip(text: "Reconciles", tint: Palette.positive)
+                                case .enrich: Chip(text: "Ref attached", tint: Palette.positive)
                                 case .duplicate: Chip(text: "Skipped", tint: .secondary)
                                 }
                             }
@@ -356,7 +361,9 @@ struct ReceiptImportSheet: View {
             let summary = try store.importPayments(rows)
             var lines = ["Imported \(summary.imported) payment\(summary.imported == 1 ? "" : "s")."]
             if summary.replaced > 0 { lines.append("Reconciled \(summary.replaced) Auto/Estimate entr\(summary.replaced == 1 ? "y" : "ies").") }
-            if summary.duplicates > 0 { lines.append("Skipped \(summary.duplicates) duplicate\(summary.duplicates == 1 ? "" : "s").") }
+            if summary.enriched > 0 { lines.append("Attached receipt reference to \(summary.enriched) payment\(summary.enriched == 1 ? "" : "s").") }
+            let pureDups = max(0, summary.duplicates - summary.enriched)
+            if pureDups > 0 { lines.append("Skipped \(pureDups) duplicate\(pureDups == 1 ? "" : "s").") }
             let detected = RenewalDetector.suggestions(store.state).count
             if detected > 0 { lines.append("Found \(detected) recurring subscription\(detected == 1 ? "" : "s") in Subscriptions.") }
             if !summary.createdAccounts.isEmpty { lines.append("Added wallets: \(summary.createdAccounts.joined(separator: ", ")).") }

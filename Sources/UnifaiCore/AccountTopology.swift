@@ -229,7 +229,7 @@ public struct AccountGraph: Equatable {
     public static func build(state: PersistentState, rates: RateTable?, lens: AccountGraphLens = .byTag, now: Date = .now) -> AccountGraph {
         let activeSubsByAccount: [UUID: [SubscriptionSchedule]] = Dictionary(grouping: state.subscriptions.filter { !$0.isPaused(at: now) && $0.accountID != nil }) { $0.accountID! }
         let accruingByAccount: [UUID: Money] = Dictionary(state.accruingThisMonth(now: now).map { ($0.account.id, $0.amount) }, uniquingKeysWith: { a, _ in a })
-        let paymentsByAccount: [UUID: [PaymentRecord]] = Dictionary(grouping: state.payments.filter { $0.accountID != nil }) { $0.accountID! }
+        let paymentsByAccount: [UUID: [PaymentRecord]] = Dictionary(grouping: state.activePayments.filter { $0.accountID != nil }) { $0.accountID! }
 
         let nodes: [WalletNode] = state.accounts.map { account in
             let provider = Catalogue.integration(account.integrationID)?.name ?? account.integrationID

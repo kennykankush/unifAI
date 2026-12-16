@@ -431,13 +431,14 @@ struct WalletDetail: View {
     }
 
     private func paymentsPanel(_ account: ConnectedAccount) -> some View {
-        let records = store.state.payments.filter { $0.accountID == account.id }.sorted { $0.paidAt > $1.paidAt }
+        let records = store.state.activePayments.filter { $0.accountID == account.id }.sorted { $0.paidAt > $1.paidAt }
+        let grants = store.state.activeCreditGrants.filter { $0.accountID == account.id }.sorted { $0.grantedAt > $1.grantedAt }
         return VStack(alignment: .leading, spacing: 8) {
             SectionHeading(title: "Payments", subtitle: records.isEmpty ? "None recorded" : "\(records.count)") {
                 Button { addingPayment = true } label: { Label("Add Payment", systemImage: "plus") }
                     .buttonStyle(PillButtonStyle(compact: true))
             }
-            if records.isEmpty {
+            if records.isEmpty && grants.isEmpty {
                 Text(account.integrationID == "azure-subscription" ? "Azure bills after each month. Unifai records the month's usage as an Estimate at month end; import the invoice to replace it."
                      : "Record top-ups and charges for this wallet in Payments.")
                     .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
@@ -465,6 +466,25 @@ struct WalletDetail: View {
                         .buttonStyle(IconButtonStyle()).help("Correct payment details").accessibilityLabel("Edit \(record.description)")
                 }
                 .padding(.horizontal, 10).padding(.vertical, 6)
+            }
+            if !grants.isEmpty {
+                Divider().padding(.vertical, 4)
+                Text("PROMO CREDITS & VOUCHERS (NON-CASH)")
+                    .font(.system(size: 10, weight: .bold)).tracking(0.8).foregroundStyle(.tertiary)
+                    .padding(.horizontal, 10)
+                ForEach(grants.prefix(8)) { grant in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(grant.description).font(.system(size: 12.5, weight: .semibold)).lineLimit(1)
+                            Text("\(grant.grantedAt.formatted(date: .abbreviated, time: .omitted)) · \(grant.source)")
+                                .font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        MoneyText(money: grant.money, size: 13.5, prefix: "+")
+                            .foregroundStyle(Palette.accentInk)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 4)
+                }
             }
         }
         .surface(padding: 20, radius: 22)

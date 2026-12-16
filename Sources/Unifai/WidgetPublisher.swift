@@ -31,14 +31,14 @@ import UnifaiCore
 
     private static func spend(_ store: AppStore, now: Date) -> WidgetSnapshot.Spend? {
         let state = store.state
-        guard let currency = state.monthlyBudget?.currency ?? state.displayCurrency ?? SpendSeries.currencies(state.payments).first else { return nil }
+        guard let currency = state.monthlyBudget?.currency ?? state.displayCurrency ?? SpendSeries.currencies(state.activePayments).first else { return nil }
         let month = state.monthToDateSpend(in: currency, rates: store.rates, now: now, includeAccruing: true)
         let accruing = state.accruingThisMonth(now: now).compactMap { item -> Decimal? in
             if item.amount.currency == currency { return item.amount.amount }
             return store.rates?.convert(item.amount, to: currency, on: now)?.amount
         }.reduce(0, +)
         // Same basis as the menu bar: combined at ECB rates when a display currency is set.
-        let payments = state.displayCurrency == currency && store.rates != nil ? state.payments(in: currency, rates: store.rates!).converted : state.payments
+        let payments = state.displayCurrency == currency && store.rates != nil ? state.payments(in: currency, rates: store.rates!).converted : state.activePayments
         let calendar = Calendar.current
         let starts = (0..<6).reversed().compactMap { calendar.date(byAdding: .month, value: -$0, to: calendar.dateInterval(of: .month, for: now)?.start ?? now) }
         let months = starts.map { start -> Double in
@@ -92,7 +92,7 @@ import UnifaiCore
             value = spent
         } else if let plan = snapshot?.plan {
             caption = "Plan"; text = plan
-        } else if let paid = Ledger.paidTotals(state.payments.filter { $0.accountID == account.id }).first {
+        } else if let paid = Ledger.paidTotals(state.activePayments.filter { $0.accountID == account.id }).first {
             caption = "Paid"; value = paid
         } else {
             text = account.mode == .manual ? "No payments" : "Refresh to read"

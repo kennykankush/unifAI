@@ -28,6 +28,10 @@ public struct SpendingBreakdown: Codable, Equatable {
         public var conversion: String?
         public var stale: Bool
         public var lastError: String?
+        public var scheduleID: UUID? = nil
+        public var verificationState: PaymentVerificationState? = nil
+        public var needsReceiptVerification: Bool? = nil
+        public var changeGroupID: UUID? = nil
     }
     public struct Subtotal: Codable, Identifiable, Equatable {
         public var id: String
@@ -57,7 +61,9 @@ public extension PersistentState {
         let monthStart = Calendar.current.dateInterval(of: .month, for: now)?.start ?? now
         var entries: [SpendingBreakdown.Entry] = []
         func append(id: String, accountID: UUID?, description: String, kind: String, status: SpendingBreakdown.Status,
-                    date: Date, amount: Money, stale: Bool = false, error: String? = nil) {
+                    date: Date, amount: Money, stale: Bool = false, error: String? = nil,
+                    scheduleID: UUID? = nil, verificationState: PaymentVerificationState? = nil,
+                    needsReceiptVerification: Bool? = nil, changeGroupID: UUID? = nil) {
             let account = accounts.first { $0.id == accountID }
             let converted = amount.currency == target ? amount : rates?.convert(amount, to: target, on: date)
             var conversion: String?
@@ -69,15 +75,32 @@ public extension PersistentState {
             entries.append(.init(id: id, accountID: accountID, providerID: account?.integrationID,
                                  account: account.map { "\(Catalogue.integration($0.integrationID)?.name ?? $0.integrationID) · \($0.label)" },
                                  description: description, kind: kind, status: status, date: date,
-                                 original: amount, converted: converted, conversion: conversion, stale: stale, lastError: error))
+                                 original: amount, converted: converted, conversion: conversion, stale: stale, lastError: error,
+                                 scheduleID: scheduleID, verificationState: verificationState,
+                                 needsReceiptVerification: needsReceiptVerification, changeGroupID: changeGroupID))
         }
-        for payment in payments where payment.paidAt <= end && (since == nil || payment.paidAt >= since!)
+        for payment in payments where !payment.isVoided && payment.paidAt <= end && (since == nil || payment.paidAt >= since!)
             && (accountID == nil || payment.accountID == accountID) {
+            let unresolvedLowerBound = payment.isUnresolvedLowerBoundDetection && payment.verificationState != .userVerifiedAmount
+            let entryStatus: SpendingBreakdown.Status = (payment.estimated == true || unresolvedLowerBound)
+                ? .estimate
+                : payment.scheduleID != nil ? .automatic : .confirmed
             append(id: payment.id.uuidString, accountID: payment.accountID, description: payment.description, kind: payment.kind.rawValue,
-                   status: payment.estimated == true ? .estimate : payment.scheduleID != nil ? .automatic : .confirmed,
-                   date: payment.paidAt, amount: Money(payment.kind == .refund ? -payment.money.amount : payment.money.amount, payment.money.currency))
+                   status: entryStatus,
+                   date: payment.paidAt, amount: Money(payment.kind == .refund ? -payment.money.amount : payment.money.amount, payment.money.currency),
+                   scheduleID: payment.effectiveScheduleID,
+                   verificationState: payment.effectiveVerificationState,
+                   needsReceiptVerification: payment.isUnresolvedLowerBoundDetection ? true : nil,
+                   changeGroupID: payment.changeGroupID)
         }
-        var notes = ["Confirmed, estimated and automatically recorded payments are shown separately. Refunds reduce the total. Future renewals and prepaid credit remaining are not included."]
+        var notes = ["Confirmed, estimated and automatically recorded payments are shown separately. Refunds reduce the total. Voided payments, non-cash promo vouchers, future renewals and prepaid credit remaining are excluded."]
+        let periodGrants = activeCreditGrants.filter {
+            $0.grantedAt <= end && (since == nil || $0.grantedAt >= since!) && (accountID == nil || $0.accountID == accountID)
+        }
+        if !periodGrants.isEmpty {
+            let grantSummary = Ledger.creditGrantTotals(periodGrants, since: since, through: end).map(\.plainText).joined(separator: ", ")
+            notes.append("Non-cash credit grants / vouchers in period (excluded from cash spend): \(grantSummary).")
+        }
         // A current month-to-date snapshot cannot answer a historical or partial-month interval.
         let canIncludeAccruing = end >= now && (since == nil || since! <= monthStart)
         if includeAccruing && canIncludeAccruing {
