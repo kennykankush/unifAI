@@ -77,7 +77,6 @@ struct MainView: View {
     @State private var dockExpanded = true
     @State private var selectedProposalID: UUID?
     @State private var showAgentPopover = false
-    @State private var proposalWatcher = ProposalWatcher()
     @Namespace private var navNamespace
     struct Removal: Identifiable { let id = UUID(); let title: String; let action: () throws -> Void }
 
@@ -167,29 +166,6 @@ struct MainView: View {
         .onChange(of: search) { _, _ in timelinePage = 0 }
         .onChange(of: timelinePage) { _, _ in scroll.scrollTo("timeline-events", anchor: .top) }
         .onChange(of: connectorTab) { _, _ in search = "" }
-        .task {
-            // Record renewals that fell due while the app was closed, then check every 30 minutes.
-            while !Task.isCancelled {
-                try? store.captureCurrentMonthBudget()
-                if !fixtureMode { try? await store.refreshMCPActivity() }
-                announce(store.recordDueRenewals())
-                announce(store.closePayAsYouGoPeriods())
-                await store.refreshRatesIfNeeded()
-                await store.refreshStaleAccounts()
-                store.followWalletRepositories()
-                await store.refreshDueRepositories()
-                await store.refreshTimeline()
-                Notifier.shared.evaluate(store)
-                try? await Task.sleep(for: .seconds(1800))
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            try? store.captureCurrentMonthBudget()
-            announce(store.recordDueRenewals()); announce(store.closePayAsYouGoPeriods())
-            let autoApplied = store.processAutoApplicableProposals()
-            if !autoApplied.isEmpty { Notifier.shared.notifyAutoApplied(autoApplied, store: store) }
-        }
-        .onChange(of: store.state) { _, _ in Notifier.shared.evaluate(store) }
         .onAppear {
             AppRuntime.openMain = { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
             AppRuntime.openSettings = { editor = .settings }
@@ -210,21 +186,10 @@ struct MainView: View {
                     withAnimation(.snappy(duration: 0.24)) { dockExpanded.toggle() }
                 }
             }
-            let initialAuto = store.processAutoApplicableProposals()
-            if !initialAuto.isEmpty { Notifier.shared.notifyAutoApplied(initialAuto, store: store) }
-            proposalWatcher.start(directory: store.proposalOutbox.directory) {
-                let previousIDs = Set(store.pendingProposals.map(\.id))
-                let autoApplied = store.processAutoApplicableProposals()
-                if !autoApplied.isEmpty {
-                    Notifier.shared.notifyAutoApplied(autoApplied, store: store)
-                }
-                let added = store.pendingProposals.filter { !previousIDs.contains($0.id) }
-                if !added.isEmpty {
-                    withAnimation(.snappy(duration: 0.24)) {
-                        dockExpanded = true
-                        if selectedProposalID == nil { selectedProposalID = added.first?.id }
-                    }
-                    Notifier.shared.notifyNewProposals(store)
+            AppRuntime.onNewProposals = { added in
+                withAnimation(.snappy(duration: 0.24)) {
+                    dockExpanded = true
+                    if selectedProposalID == nil { selectedProposalID = added.first?.id }
                 }
             }
             if let key = AppRuntime.pendingMonthlyReview, let date = MonthlyReview.date(for: key) { AppRuntime.pendingMonthlyReview = nil; destination = .payments; editor = .monthlyReview(date) }
@@ -236,6 +201,9 @@ struct MainView: View {
                 editor = .breakdown(CommandLine.arguments[index + 1] == "month", activeCurrency)
             }
             AppRuntime.scheduleTestClick()
+        }
+        .onDisappear {
+            AppRuntime.onNewProposals = nil
         }
         .sheet(item: $editor) { item in
             switch item {
@@ -867,13 +835,6 @@ struct MainView: View {
             } catch { store.notice = error.localizedDescription }
             signingIn.remove(account.id)
         }
-    }
-
-    private func announce(_ recorded: [PaymentRecord]) {
-        guard !recorded.isEmpty else { return }
-        Notifier.shared.renewalsRecorded(recorded)
-        let list = recorded.map { "\($0.description) \($0.money.plainText) on \($0.paidAt.formatted(date: .abbreviated, time: .omitted))" }
-        store.notice = "Recorded \(recorded.count) automatic payment\(recorded.count == 1 ? "" : "s"): \(list.joined(separator: "; ")). They are marked Auto until a receipt or invoice confirms them."
     }
 
     /// Saves a month's statement as a PDF where the user chooses, with a CSV of the same rows beside it.

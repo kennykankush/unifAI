@@ -7,6 +7,7 @@ struct SpendingBreakdownView: View {
     @EnvironmentObject private var store: AppStore
     @Environment(\.dismiss) private var dismiss
     @State var monthOnly: Bool
+    @State private var sliceTab = "account"
     let currency: String
 
     private var report: SpendingBreakdown {
@@ -41,6 +42,36 @@ struct SpendingBreakdownView: View {
                     }.surface(padding: 20, radius: 18)
                     if !breakdown.complete {
                         InlineNotice(text: "This total is incomplete. Entries without an exchange rate are listed below but are not added.")
+                    }
+                    if !breakdown.entries.isEmpty {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack {
+                                Text("Subtotals").font(.system(size: 14, weight: .semibold))
+                                Spacer()
+                                Picker("Group by", selection: $sliceTab) {
+                                    Text("Account").tag("account")
+                                    Text("Category").tag("tag")
+                                    Text("Billing rail").tag("rail")
+                                }
+                                .pickerStyle(.segmented)
+                                .labelsHidden()
+                                .frame(width: 260)
+                            }
+                            let rows: [SpendingBreakdown.Subtotal] = {
+                                switch sliceTab {
+                                case "tag": return breakdown.byPrimaryTag ?? []
+                                case "rail": return breakdown.byBillingPlatform ?? []
+                                default: return breakdown.byAccount
+                                }
+                            }()
+                            ForEach(rows) { row in
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(row.name).font(.system(size: 12.5, weight: .medium))
+                                    Spacer(minLength: 12)
+                                    MoneyText(money: row.amount, size: 13, weight: .semibold)
+                                }
+                            }
+                        }.surface(padding: 18, radius: 18)
                     }
                     if breakdown.entries.isEmpty {
                         Text("No payments or current usage in this period.").foregroundStyle(.secondary).padding(.vertical, 30)

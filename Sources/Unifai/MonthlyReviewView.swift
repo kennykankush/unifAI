@@ -13,6 +13,7 @@ struct MonthlyReviewView: View {
     @State private var editingPayment: PaymentRecord?
     @State private var showingImport = false
     @State private var copiedPrompt = false
+    @State private var sliceMode = "account"
     @State private var error: String?
     init(month: Date) { _month = State(initialValue: Calendar.current.dateInterval(of: .month, for: month)!.start) }
     private var review: MonthlyReview { MonthlyReview(state: store.state, month: month, rates: store.rates) }
@@ -66,26 +67,53 @@ struct MonthlyReviewView: View {
                         if review.unconfirmedCount > 0 { Text("Includes \(review.unconfirmedCount) estimated or unconfirmed record\(review.unconfirmedCount == 1 ? "" : "s"). Confirm the charges before treating this comparison as final.").font(.caption).foregroundStyle(.secondary) }
                     }.surface(padding: 20, radius: 22)
                     VStack(alignment: .leading, spacing: 12) {
-                        SectionHeading(title: "Where your money went", subtitle: "By wallet · refunds included")
-                        if review.breakdown.byAccount.isEmpty { Text("No payments recorded for this month.").foregroundStyle(.secondary) }
-                        ForEach(review.breakdown.byAccount) { row in
-                            HStack(alignment: .firstTextBaseline) {
-                                Text(row.name).font(.system(size: 13, weight: .medium)); Spacer(minLength: 18)
-                                Text(amounts(review.breakdown.entries.filter { ($0.accountID?.uuidString ?? "unassigned") == row.id })).font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                        HStack(alignment: .center, spacing: 12) {
+                            SectionHeading(title: "Where your money went", subtitle: sliceSubtitle)
+                            Spacer()
+                            Picker("Slice", selection: $sliceMode) {
+                                Text("Wallet").tag("account")
+                                Text("Category").tag("tag")
+                                Text("Rail").tag("rail")
+                                if !review.byLogin.isEmpty {
+                                    Text("Login").tag("login")
+                                }
                             }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: review.byLogin.isEmpty ? 220 : 280)
                         }
-                    }.surface(padding: 20, radius: 22)
-                    if !review.byLogin.isEmpty {
-                        VStack(alignment: .leading, spacing: 12) {
-                            SectionHeading(title: "By sign-in account", subtitle: "Grouped by wallet login")
+                        if review.breakdown.entries.isEmpty {
+                            Text("No payments recorded for this month.").foregroundStyle(.secondary)
+                        } else if sliceMode == "tag" {
+                            ForEach(review.breakdown.byPrimaryTag ?? []) { row in
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(row.name).font(.system(size: 13, weight: .medium)); Spacer(minLength: 18)
+                                    Text(amounts(review.breakdown.entries.filter { ($0.primaryTag ?? "Unassigned") == row.id })).font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                                }
+                            }
+                        } else if sliceMode == "rail" {
+                            ForEach(review.breakdown.byBillingPlatform ?? []) { row in
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(row.name).font(.system(size: 13, weight: .medium)); Spacer(minLength: 18)
+                                    Text(amounts(review.breakdown.entries.filter { ($0.billingPlatform ?? "Unassigned") == row.id })).font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                                }
+                            }
+                        } else if sliceMode == "login" && !review.byLogin.isEmpty {
                             ForEach(review.byLogin) { row in
                                 HStack(alignment: .firstTextBaseline) {
                                     Text(row.name).font(.system(size: 13, weight: .medium)); Spacer(minLength: 18)
                                     Text(review.breakdown.complete ? row.amount.plainText : "Mixed currencies").font(.system(size: 13, weight: .semibold)).monospacedDigit()
                                 }
                             }
-                        }.surface(padding: 20, radius: 22)
-                    }
+                        } else {
+                            ForEach(review.breakdown.byAccount) { row in
+                                HStack(alignment: .firstTextBaseline) {
+                                    Text(row.name).font(.system(size: 13, weight: .medium)); Spacer(minLength: 18)
+                                    Text(amounts(review.breakdown.entries.filter { ($0.accountID?.uuidString ?? "unassigned") == row.id })).font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                                }
+                            }
+                        }
+                    }.surface(padding: 20, radius: 22)
                     VStack(alignment: .leading, spacing: 12) {
                         HStack(spacing: 8) {
                             SectionHeading(title: "Reconcile receipts", subtitle: unconfirmedRecords.isEmpty ? "All confirmed" : "\(unconfirmedRecords.count) needing confirmation")
@@ -165,6 +193,15 @@ struct MonthlyReviewView: View {
             }
         }
     }
+    private var sliceSubtitle: String {
+        switch sliceMode {
+        case "tag": return "By primary category · sums to 100%"
+        case "rail": return "By billing rail · refunds included"
+        case "login": return "Grouped by wallet login"
+        default: return "By wallet · refunds included"
+        }
+    }
+
     private func exportStatement() {
         let statement = MonthlyStatement(state: store.state, month: month, rates: store.rates)
         let panel = NSSavePanel()

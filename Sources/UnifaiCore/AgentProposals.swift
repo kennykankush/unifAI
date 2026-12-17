@@ -110,6 +110,7 @@ public struct AgentProposal: Codable, Identifiable, Equatable {
         case importReceiptBatch(csv: String, allowCreateWallet: Bool? = nil, supersedePaymentIDs: [UUID]? = nil)
         case updateSettings(SettingsPayload)
         case requestRefresh(accountID: UUID?)
+        case linkMCPPurchase(server: String, name: String, plan: MCPPurchase.Plan, startedAt: Date, paymentID: UUID, scheduleID: UUID?)
         case changeSet(title: String?, operations: [Action])
     }
 
@@ -1139,6 +1140,63 @@ public enum AgentProposalGuardrails {
                               headline: acct.map { "Refresh \(Catalogue.integration($0.integrationID)?.name ?? $0.label)" } ?? "Refresh live wallets",
                               diffChips: chips, checks: checks, isZeroCash: true, touchedAccountIDs: touchedAccounts)
 
+        case .linkMCPPurchase(let server, let name, let plan, let startedAt, let paymentID, let scheduleID):
+            isZeroCash = true
+            touchedPayments.insert(paymentID)
+            if let scheduleID { touchedSchedules.insert(scheduleID) }
+            guard let cleanServer = MCPHistory.serverKey(server) else {
+                checks.append(.init(.error, "Invalid MCP server key “\(server)”."))
+                return Evaluation(targetAccountID: nil, integrationID: nil, headline: "Link MCP server", diffChips: [], checks: checks, isZeroCash: true)
+            }
+            let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if cleanName.isEmpty || cleanName.count > 100 {
+                checks.append(.init(.error, "MCP display name must be 1–100 characters."))
+            }
+            if startedAt > now {
+                checks.append(.init(.error, "started_at cannot be in the future."))
+            }
+            if (state.mcpPurchases ?? []).contains(where: { $0.server.caseInsensitiveCompare(cleanServer) == .orderedSame }) {
+                checks.append(.init(.error, "MCP server “\(cleanServer)” already has a linked purchase."))
+            }
+            let payment = state.payments.first(where: { $0.id == paymentID && !$0.isVoided })
+            var targetAcct: ConnectedAccount?
+            if let payment {
+                if payment.kind == .refund {
+                    checks.append(.init(.error, "Cannot link a refund payment to an MCP purchase."))
+                }
+                if (state.mcpPurchases ?? []).contains(where: { $0.paymentID == paymentID }) {
+                    checks.append(.init(.error, "That payment is already linked to an MCP server."))
+                }
+                if let ownerID = payment.accountID, let acct = state.accounts.first(where: { $0.id == ownerID }) {
+                    targetAcct = acct
+                    touchedAccounts.insert(acct.id)
+                } else {
+                    checks.append(.init(.error, "Choose a payment assigned to an existing wallet."))
+                }
+            } else {
+                checks.append(.init(.error, "Active payment not found."))
+            }
+            if let scheduleID {
+                if let sched = state.subscriptions.first(where: { $0.id == scheduleID }) {
+                    if let ownerID = targetAcct?.id, sched.accountID != ownerID {
+                        checks.append(.init(.error, "Linked schedule belongs to a different wallet than the payment."))
+                    }
+                } else {
+                    checks.append(.init(.error, "Subscription schedule not found."))
+                }
+            }
+            if !checks.contains(where: { $0.level == .error }) {
+                checks.append(.init(.ok, "Links local MCP usage to renewal check-ins · 0 cash impact"))
+            }
+            chips.append("MCP: \(cleanServer)")
+            chips.append("Plan: \(plan.rawValue)")
+            if let targetAcct { chips.append("Wallet: \(accountName(targetAcct))") }
+            return Evaluation(targetAccountID: targetAcct?.id, integrationID: targetAcct?.integrationID,
+                              headline: "Link MCP “\(cleanServer)” → \(cleanName)",
+                              diffChips: chips, checks: checks, isZeroCash: true,
+                              touchedAccountIDs: touchedAccounts, touchedScheduleIDs: touchedSchedules,
+                              touchedPaymentIDs: touchedPayments, newEntitySignatures: ["mcp:\(cleanServer)"])
+
         case .changeSet(let title, let operations):
             guard !operations.isEmpty, operations.count <= 25 else {
                 return Evaluation(targetAccountID: nil, integrationID: nil, headline: title ?? "Change Set",
@@ -1204,10 +1262,40 @@ public enum AgentProposalEngine {
         public var followRepos: Bool = false
         public var refreshRates: Bool = false
         public var deleteKeychainAccountIDs: [UUID] = []
+        public var changeGroupID: UUID? = nil
+    }
+
+    /// Single shared reconciliation helper: if a confirmed subscription payment unambiguously settles
+    /// a single active overdue/due manual schedule on the same wallet (matching currency and 0.5x–1.5x
+    /// price range), advance that schedule to its next billing date atomically.
+    public static func reconcileDueManual(_ payment: PaymentRecord, in state: inout PersistentState, now: Date = .now) {
+        guard !payment.isVoided, !payment.autoRecorded, payment.kind == .subscription, let acctID = payment.accountID else { return }
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: now)
+        let matches = state.subscriptions.indices.filter { idx in
+            let sub = state.subscriptions[idx]
+            guard sub.accountID == acctID, sub.willRenew(at: now), !sub.recordsAutomatically else { return false }
+            guard payment.money.currency.caseInsensitiveCompare(sub.price.currency) == .orderedSame else { return false }
+            let low = sub.price.amount * Decimal(string: "0.5")!
+            let high = sub.price.amount * Decimal(string: "1.5")!
+            guard payment.money.amount >= low && payment.money.amount <= high else { return false }
+            let dueDay = cal.startOfDay(for: sub.nextRenewal)
+            guard dueDay <= today else { return false }
+            let windowStart = cal.date(byAdding: .day, value: -7, to: dueDay) ?? dueDay.addingTimeInterval(-7 * 86400)
+            return payment.paidAt >= windowStart && payment.paidAt <= now
+        }
+        guard matches.count == 1, let idx = matches.first else { return }
+        var updated = state.subscriptions[idx]
+        updated.nextRenewal = RenewalCheckIn.advancedNextRenewal(for: updated, now: now)
+        updated.snoozedUntil = nil
+        if updated.isStoppedByEndDate(updated.nextRenewal) {
+            updated.status = .paused; updated.pausedAt = updated.endsOn ?? now; updated.endsOn = nil
+        }
+        state.subscriptions[idx] = updated
     }
 
     /// Applies any `AgentProposal.Action` purely onto `state` (in-memory atomic transition).
-    /// Used both for Change Set dry-run simulation and inside `AppStore.change { ... }` live commits.
+    /// Used for Change Set dry-run simulation, atomic proposal approvals, and direct GUI mutations.
     public static func applyPure(_ action: AgentProposal.Action, to state: inout PersistentState, now: Date = .now) throws -> ApplySideEffects {
         var effects = ApplySideEffects()
 
@@ -1237,29 +1325,7 @@ public enum AgentProposalEngine {
         }
 
         func reconcileDueManual(_ payment: PaymentRecord) {
-            guard !payment.isVoided, !payment.autoRecorded, payment.kind == .subscription, let acctID = payment.accountID else { return }
-            let cal = Calendar.current
-            let today = cal.startOfDay(for: now)
-            let matches = state.subscriptions.indices.filter { idx in
-                let sub = state.subscriptions[idx]
-                guard sub.accountID == acctID, sub.willRenew(at: now), !sub.recordsAutomatically else { return false }
-                guard payment.money.currency.caseInsensitiveCompare(sub.price.currency) == .orderedSame else { return false }
-                let low = sub.price.amount * Decimal(string: "0.5")!
-                let high = sub.price.amount * Decimal(string: "1.5")!
-                guard payment.money.amount >= low && payment.money.amount <= high else { return false }
-                let dueDay = cal.startOfDay(for: sub.nextRenewal)
-                guard dueDay <= today else { return false }
-                let windowStart = cal.date(byAdding: .day, value: -7, to: dueDay) ?? dueDay.addingTimeInterval(-7 * 86400)
-                return payment.paidAt >= windowStart && payment.paidAt <= now
-            }
-            guard matches.count == 1, let idx = matches.first else { return }
-            var updated = state.subscriptions[idx]
-            updated.nextRenewal = RenewalCheckIn.advancedNextRenewal(for: updated, now: now)
-            updated.snoozedUntil = nil
-            if updated.isStoppedByEndDate(updated.nextRenewal) {
-                updated.status = .paused; updated.pausedAt = updated.endsOn ?? now; updated.endsOn = nil
-            }
-            state.subscriptions[idx] = updated
+            Self.reconcileDueManual(payment, in: &state, now: now)
         }
 
         switch action {
@@ -1461,6 +1527,7 @@ public enum AgentProposalEngine {
             }
             state.subscriptions[idx] = updated
             effects.resolvedAccountID = updated.accountID
+            effects.changeGroupID = groupID
 
         case .renewalAction(let scheduleID, let decision, let amount, let paidAt, let reference, let updateFuturePrice, let snoozeDays, let endsOn, let removeUnconfirmedAuto, let resumeNextRenewal):
             guard let sIdx = state.subscriptions.firstIndex(where: { $0.id == scheduleID }) else {
@@ -1668,6 +1735,36 @@ public enum AgentProposalEngine {
             effects.resolvedAccountID = accountID
             effects.refreshAccountIDs.append(accountID)
 
+        case .linkMCPPurchase(let server, let name, let plan, let startedAt, let paymentID, let scheduleID):
+            guard let cleanServer = MCPHistory.serverKey(server) else {
+                throw ValidationError.message("Invalid MCP server key “\(server)”.")
+            }
+            let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleanName.isEmpty, cleanName.count <= 100, startedAt <= now else {
+                throw ValidationError.message("Enter a valid MCP name (1–100 chars) and non-future start date.")
+            }
+            guard !(state.mcpPurchases ?? []).contains(where: { $0.server.caseInsensitiveCompare(cleanServer) == .orderedSame }) else {
+                throw ValidationError.message("This MCP already has a purchase linked.")
+            }
+            guard let payment = state.payments.first(where: { $0.id == paymentID && !$0.isVoided }),
+                  let ownerID = payment.accountID,
+                  state.accounts.contains(where: { $0.id == ownerID }),
+                  payment.kind != .refund else {
+                throw ValidationError.message("Choose an existing non-refund payment assigned to a wallet.")
+            }
+            guard !(state.mcpPurchases ?? []).contains(where: { $0.paymentID == paymentID }) else {
+                throw ValidationError.message("That payment is already linked to an MCP service.")
+            }
+            if let scheduleID {
+                guard let sched = state.subscriptions.first(where: { $0.id == scheduleID }), sched.accountID == ownerID else {
+                    throw ValidationError.message("Linked schedule must exist and belong to the same wallet.")
+                }
+            }
+            let purchase = MCPPurchase(server: cleanServer, name: cleanName, plan: plan, startedAt: startedAt,
+                                       paymentID: paymentID, accountID: ownerID, scheduleID: scheduleID)
+            state.mcpPurchases = (state.mcpPurchases ?? []) + [purchase]
+            effects.resolvedAccountID = ownerID
+
         case .changeSet(_, let operations):
             for op in operations {
                 let sub = try applyPure(op, to: &state, now: now)
@@ -1787,6 +1884,9 @@ public enum AgentProposalEngine {
         }
         if let mode = payload.autoApplyMode {
             state.agentAutoApplyMode = mode
+            if mode == .autopilot, payload.autoApplyCap == nil, state.agentAutoApplyCap == nil {
+                state.agentAutoApplyCap = state.effectiveAutoApplyCap
+            }
             chips.append("Auto-apply: \(mode.title)")
         }
         if let cap = payload.autoApplyCap {
@@ -2126,7 +2226,7 @@ public enum AgentProposalTools {
             definition(
                 "stage_changeset",
                 "Stage an atomic multi-op Change Set",
-                "Bundles 1–25 ledger/account/settings operations into ONE atomic review card (e.g. plan upgrade + proration refund + void old estimate + promo voucher + label fix). Supports dry_run=true to preview exact net cash delta and conflicts before queuing. Each item in operations needs an \"op\" field and is strictly key-validated: record_payment, edit_payment, confirm_payment, supersede_payment, void_payment, restore_payment, record_credit_grant, void_credit_grant, upsert_subscription, plan_change, renewal_action, remove_subscription, wire_account, create_wallet, switch_to_manual, remove_account, set_low_balance_alert, import_receipts, update_settings (keys: display_currency, clear_display_currency, monthly_budget_amount, monthly_budget_currency, clear_monthly_budget, budget_month, budget_month_amount, budget_month_currency, clear_budget_month, coverage_start, coverage_complete, mark_month_reviewed, auto_refresh, mcp_tracking, news_feeds, new_models, add_custom_tag, remove_custom_tag, add_repository, include_prereleases, remove_repository, x_handles, dismiss_suggestion_id, auto_apply_mode, auto_apply_cap_amount, auto_apply_cap_currency), request_refresh.",
+                "Bundles 1–25 ledger/account/settings operations into ONE atomic review card (e.g. plan upgrade + proration refund + void old estimate + promo voucher + label fix). Supports dry_run=true to preview exact net cash delta and conflicts before queuing. Each item in operations needs an \"op\" field and is strictly key-validated: record_payment, edit_payment, confirm_payment, supersede_payment, void_payment, restore_payment, record_credit_grant, void_credit_grant, upsert_subscription, plan_change, renewal_action, remove_subscription, wire_account, create_wallet, switch_to_manual, remove_account, set_low_balance_alert, import_receipts, update_settings (keys: display_currency, clear_display_currency, monthly_budget_amount, monthly_budget_currency, clear_monthly_budget, budget_month, budget_month_amount, budget_month_currency, clear_budget_month, coverage_start, coverage_complete, mark_month_reviewed, auto_refresh, mcp_tracking, news_feeds, new_models, add_custom_tag, remove_custom_tag, add_repository, include_prereleases, remove_repository, x_handles, dismiss_suggestion_id, auto_apply_mode, auto_apply_cap_amount, auto_apply_cap_currency), link_mcp_purchase (keys: server, name, plan, payment_id, schedule_id, started_at), request_refresh.",
                 [
                     "idempotency_key": keyProp,
                     "source_agent": agentProp,
@@ -2558,6 +2658,7 @@ public enum AgentProposalTools {
             "news_feeds", "new_models", "add_custom_tag", "remove_custom_tag", "add_repository", "include_prereleases",
             "remove_repository", "x_handles", "dismiss_suggestion_id", "auto_apply_mode", "auto_apply_cap_amount", "auto_apply_cap_currency"
         ],
+        "link_mcp_purchase": ["op", "server", "name", "plan", "payment_id", "schedule_id", "started_at"],
         "request_refresh": ["op", "account", "account_id"]
     ]
 
@@ -2590,10 +2691,43 @@ public enum AgentProposalTools {
         case "set_low_balance_alert": return try parseAccountAction(act: "set_low_balance_alert", args: args, idempotencyKey: idempotencyKey, opIndex: opIndex, state: state, now: now)
         case "import_receipts": return try parseReceiptBatchAction(args: args)
         case "update_settings": return try parseSettingsAction(args: args)
+        case "link_mcp_purchase": return try parseLinkMCPPurchaseAction(args: args, state: state, now: now)
         case "request_refresh": return .requestRefresh(accountID: try resolveOptAccountID(args, state: state))
         default:
             throw ValidationError.message("Unknown op “\(opName)”.")
         }
+    }
+
+    private static func parseLinkMCPPurchaseAction(args: [String: Any], state: PersistentState, now: Date) throws -> AgentProposal.Action {
+        let rawServer = try reqString(args, "server")
+        guard let server = MCPHistory.serverKey(rawServer) else {
+            throw ValidationError.message("server must be a valid MCP server identifier (lowercase letters, digits, ., _, -).")
+        }
+        let paymentID = try reqUUID(args, "payment_id")
+        guard let payment = state.payments.first(where: { $0.id == paymentID && !$0.isVoided }) else {
+            throw ValidationError.message("Active payment_id \(paymentID.uuidString) not found.")
+        }
+        let name = (try optString(args, "name")?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? server
+        let planRaw = (try optString(args, "plan") ?? "monthly").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let plan: MCPPurchase.Plan
+        switch planRaw {
+        case "monthly": plan = .monthly
+        case "annual", "yearly": plan = .annual
+        case "lifetime": plan = .lifetime
+        case "one_time", "one-time", "onetime": plan = .oneTime
+        default: throw ValidationError.message("plan must be monthly, annual, lifetime, or one_time.")
+        }
+        let scheduleID: UUID?
+        if let rawSched = try optString(args, "schedule_id") {
+            scheduleID = try EntityResolver.resolveSchedule(rawSched, in: state).id
+        } else if let ownerID = payment.accountID {
+            let matchingSubs = state.subscriptions.filter { $0.accountID == ownerID && !$0.isPaused(at: now) }
+            scheduleID = matchingSubs.count == 1 ? matchingSubs[0].id : nil
+        } else {
+            scheduleID = nil
+        }
+        let startedAt = try optDate(args, "started_at") ?? payment.paidAt
+        return .linkMCPPurchase(server: server, name: name, plan: plan, startedAt: startedAt, paymentID: paymentID, scheduleID: scheduleID)
     }
 
     private static func parsePaymentAction(act: String, args: [String: Any], state: PersistentState, now: Date) throws -> AgentProposal.Action {

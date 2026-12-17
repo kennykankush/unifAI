@@ -161,13 +161,105 @@ struct MainWindowCommands: Commands {
     static var openMonthlyReview: ((Date) -> Void)?
     static var openReviewDock: (() -> Void)?
     static var toggleReviewDock: (() -> Void)?
+    static var onNewProposals: (([AgentProposal]) -> Void)?
     static var pendingMonthlyReview: String?
     static var navigate: ((Destination) -> Void)?
+}
+
+/// Owns background refresh, renewal posting, outbox watching, auto-apply, and notifications
+/// at app scope so Unifai stays fully alive as an agentic companion even when the main window is closed.
+@MainActor final class AppCoordinator {
+    private let store: AppStore
+    private let fixtureMode: Bool
+    private let proposalWatcher = ProposalWatcher()
+    private var backgroundLoop: Task<Void, Never>?
+    private var cancellables: Set<AnyCancellable> = []
+    private var started = false
+
+    init(store: AppStore, fixtureMode: Bool) {
+        self.store = store
+        self.fixtureMode = fixtureMode
+    }
+
+    func start() {
+        guard !started else { return }
+        started = true
+
+        // Process any proposals already sitting in outbox on launch, then watch continuously via kqueue.
+        let initialAuto = store.processAutoApplicableProposals()
+        if !initialAuto.isEmpty { Notifier.shared.notifyAutoApplied(initialAuto, store: store) }
+        if !store.pendingProposals.isEmpty { Notifier.shared.notifyNewProposals(store) }
+
+        proposalWatcher.start(directory: store.proposalOutbox.directory) { [weak self] in
+            guard let self else { return }
+            let previousIDs = Set(self.store.pendingProposals.map(\.id))
+            let autoApplied = self.store.processAutoApplicableProposals()
+            if !autoApplied.isEmpty {
+                Notifier.shared.notifyAutoApplied(autoApplied, store: self.store)
+            }
+            let added = self.store.pendingProposals.filter { !previousIDs.contains($0.id) }
+            if !added.isEmpty {
+                AppRuntime.onNewProposals?(added)
+                Notifier.shared.notifyNewProposals(self.store)
+            }
+        }
+
+        store.$state
+            .dropFirst()
+            .sink { [weak self] _ in
+                guard let self else { return }
+                Notifier.shared.evaluate(self.store)
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                try? self.store.captureCurrentMonthBudget()
+                self.announce(self.store.recordDueRenewals())
+                self.announce(self.store.closePayAsYouGoPeriods())
+                let autoApplied = self.store.processAutoApplicableProposals()
+                if !autoApplied.isEmpty { Notifier.shared.notifyAutoApplied(autoApplied, store: self.store) }
+            }
+            .store(in: &cancellables)
+
+        backgroundLoop = Task { [weak self] in
+            while let self, !Task.isCancelled {
+                try? self.store.captureCurrentMonthBudget()
+                if !self.fixtureMode { try? await self.store.refreshMCPActivity() }
+                self.announce(self.store.recordDueRenewals())
+                self.announce(self.store.closePayAsYouGoPeriods())
+                await self.store.refreshRatesIfNeeded()
+                await self.store.refreshStaleAccounts()
+                self.store.followWalletRepositories()
+                await self.store.refreshDueRepositories()
+                await self.store.refreshTimeline()
+                Notifier.shared.evaluate(self.store)
+                try? await Task.sleep(for: .seconds(1800))
+            }
+        }
+    }
+
+    func stop() {
+        backgroundLoop?.cancel()
+        backgroundLoop = nil
+        proposalWatcher.stop()
+        cancellables.removeAll()
+        started = false
+    }
+
+    private func announce(_ recorded: [PaymentRecord]) {
+        guard !recorded.isEmpty else { return }
+        Notifier.shared.renewalsRecorded(recorded)
+        let list = recorded.map { "\($0.description) \($0.money.plainText) on \($0.paidAt.formatted(date: .abbreviated, time: .omitted))" }
+        store.notice = "Recorded \(recorded.count) automatic payment\(recorded.count == 1 ? "" : "s"): \(list.joined(separator: "; ")). They are marked Auto until a receipt or invoice confirms them."
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var companion: MenuBarController?
     private var widgets: WidgetPublisher?
+    private var coordinator: AppCoordinator?
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -176,6 +268,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let store = AppRuntime.store {
             companion = MenuBarController(store: store, fixtureMode: AppRuntime.fixtureMode)
             widgets = WidgetPublisher(store: store)
+            if AppRuntime.exportGraphDirectory == nil {
+                let runner = AppCoordinator(store: store, fixtureMode: AppRuntime.fixtureMode)
+                runner.start()
+                coordinator = runner
+            }
             AppRuntime.showCompanion = { [weak self] in self?.companion?.toggle() }
             if let dir = AppRuntime.exportGraphDirectory {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.2) {
@@ -186,6 +283,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        coordinator?.stop()
     }
     @MainActor
     private func captureGraphSnapshots(store: AppStore, to directory: URL) async {
@@ -431,6 +531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 struct MenuPanel: View {
     @EnvironmentObject private var store: AppStore
     let fixtureMode: Bool
+    @State private var proposalError: String?
     var body: some View {
         let combined = store.state.displayCurrency.flatMap { target in store.rates.map { Ledger.paidTotals(store.state.payments(in: target, rates: $0).converted) } }
         let totals = combined ?? Ledger.paidTotals(store.state.activePayments)
@@ -445,6 +546,80 @@ struct MenuPanel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let error = store.loadFailure { InlineNotice(text: error) }
+                    if let proposalError { InlineNotice(text: proposalError) }
+                    if let first = store.pendingProposals.first {
+                        let eval = store.evaluateProposal(first)
+                        let pendingCount = store.pendingProposals.count
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(Palette.accentDeep)
+                                Text(pendingCount == 1 ? "\(first.displayAgentName) proposal" : "\(pendingCount) proposals queued")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(Palette.accentDeep)
+                                Spacer()
+                                if eval.isZeroCash {
+                                    Text("0 cash").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                                } else if let delta = eval.netCashDelta.first {
+                                    let sign = delta.amount >= 0 ? "+" : "−"
+                                    Text("\(sign)\(Money(abs(delta.amount), delta.currency).plainText)")
+                                        .font(.system(size: 10, weight: .bold)).monospacedDigit()
+                                        .foregroundStyle(delta.amount >= 0 ? Palette.warning : Palette.positive)
+                                }
+                            }
+                            Text(eval.headline)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            if let firstChip = eval.diffChips.first {
+                                Text(eval.diffChips.prefix(2).joined(separator: " · "))
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                let _ = firstChip
+                            }
+                            if eval.hasConflicts {
+                                Text("Conflicts with another queued proposal — open Review Dock.")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(Palette.warning)
+                            }
+                            HStack(spacing: 6) {
+                                if eval.isValid && !eval.hasConflicts {
+                                    Button("Approve") {
+                                        do {
+                                            _ = try store.approveProposal(first.id)
+                                            proposalError = nil
+                                        } catch {
+                                            proposalError = error.localizedDescription
+                                        }
+                                    }
+                                    .buttonStyle(PillButtonStyle(kind: .primary, compact: true))
+                                }
+                                Button("Reject") {
+                                    do {
+                                        try store.rejectProposal(first.id)
+                                        proposalError = nil
+                                    } catch {
+                                        proposalError = error.localizedDescription
+                                    }
+                                }
+                                .buttonStyle(PillButtonStyle(compact: true))
+                                Spacer()
+                                Button(pendingCount > 1 ? "Dock (\(pendingCount))" : "Inspect") {
+                                    AppRuntime.openMain?()
+                                    AppRuntime.openReviewDock?()
+                                    NSApp.activate(ignoringOtherApps: true)
+                                }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Palette.accentDeep)
+                            }
+                        }
+                        .padding(12)
+                        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Palette.accent.opacity(0.14)))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Palette.accentDeep.opacity(0.28), lineWidth: 1))
+                    }
                     let urgentCheckIns = RenewalCheckIn.urgent(in: store.state)
                     if let first = urgentCheckIns.first {
                         Button {
@@ -574,6 +749,10 @@ struct MenuPanel: View {
         }
         if let weekly = store.state.accounts.first(where: { $0.integrationID == "codex" })?.snapshot?.allowances?.first(where: { $0.windowMinutes == 10080 }) {
             parts.append("Codex \(weekly.usedPercent)%")
+        }
+        let queued = store.pendingProposals.count
+        if queued > 0 {
+            parts.append("Review \(queued)")
         }
         button.attributedTitle = NSAttributedString(string: parts.isEmpty ? "" : " " + parts.joined(separator: " · "),
                                                     attributes: [.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)])

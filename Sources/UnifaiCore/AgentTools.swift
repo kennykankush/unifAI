@@ -26,7 +26,7 @@ public enum AgentTools {
             definition(
                 "get_spending_breakdown",
                 "Explain spending & cash totals",
-                "Explains dashboard cash arithmetic with original and converted amounts, exchange-rate notes, confirmed/estimated/automatic payments, accruing usage, per-account subtotals, schedule links, and separate non-cash credit grants. Defaults to this calendar month in display currency.",
+                "Explains dashboard cash arithmetic with original and converted amounts, exchange-rate notes, confirmed/estimated/automatic payments, accruing usage, per-account/category/billing-rail subtotals, schedule links, and separate non-cash credit grants. Defaults to this calendar month in display currency.",
                 [
                     "period": ["type": "string", "enum": ["month", "all"], "default": "month"],
                     "since": ["type": "string", "description": "Inclusive YYYY-MM-DD or ISO timestamp; overrides period start."],
@@ -34,6 +34,8 @@ public enum AgentTools {
                     "currency": ["type": "string", "description": "ISO display currency; defaults to user preference, then USD."],
                     "account": accountRefParam,
                     "account_id": accountRefParam,
+                    "tag": ["type": "string", "description": "Optional stack tag filter matched against wallet tags (e.g. \"AI Brain\", \"Model API\", \"Cloud & Infra\", \"Work\", \"Personal\")."],
+                    "billing_platform": ["type": "string", "description": "Optional billing rail filter (e.g. \"Direct / Stripe\", \"Apple App Store\", \"Employer / Org\", or \"unwired\")."],
                     "include_accruing": ["type": "boolean", "default": true],
                     "include_voided": ["type": "boolean", "default": false, "description": "When true, also returns voided/superseded entries separately (never added to totals)."],
                     "limit": limitParam,
@@ -572,6 +574,8 @@ public enum AgentTools {
 
         case "get_spending_breakdown":
             let accountID = try resolveOptionalAccountID()
+            let tagFilter = try string(arguments, "tag")
+            let railFilter = try string(arguments, "billing_platform")
             let limit = try integer(arguments, "limit", default: 100, range: 1...200)
             let offset = try integer(arguments, "offset", default: 0, range: 0...100000)
             let period = try string(arguments, "period") ?? "month"
@@ -580,16 +584,33 @@ public enum AgentTools {
             let through = try date(arguments, "through", endOfDay: true)
             guard since == nil || since! <= min(through ?? now, now) else { throw ValidationError.message("since must not be after through or the present.") }
             var result = state.spendingBreakdown(in: currency, rates: rates, since: since, through: through,
-                                                 includeAccruing: try boolean(arguments, "include_accruing", default: true), accountID: accountID, now: now)
+                                                 includeAccruing: try boolean(arguments, "include_accruing", default: true),
+                                                 accountID: accountID, tag: tagFilter, billingPlatform: railFilter, now: now)
             let count = result.entries.count
             result.entries = Array(result.entries.dropFirst(offset).prefix(limit))
             let end = min(through ?? now, now)
+            let acctMap = Dictionary(uniqueKeysWithValues: state.accounts.map { ($0.id, $0) })
+            func matchesMeta(_ aid: UUID?) -> Bool {
+                if let accountID, aid != accountID { return false }
+                let acct = aid.flatMap { acctMap[$0] }
+                if let tf = tagFilter?.trimmingCharacters(in: .whitespacesAndNewlines), !tf.isEmpty {
+                    guard let acct else { return tf.caseInsensitiveCompare("unassigned") == .orderedSame }
+                    guard acct.effectiveTags.contains(where: { $0.caseInsensitiveCompare(tf) == .orderedSame }) else { return false }
+                }
+                if let rf = railFilter?.trimmingCharacters(in: .whitespacesAndNewlines), !rf.isEmpty {
+                    let lower = rf.lowercased()
+                    if lower == "unwired" || lower == "unwired rail" || lower == "none" { return acct != nil && acct?.trimmedBillingPlatform == nil }
+                    if lower == "unassigned" { return acct == nil }
+                    guard let rail = acct?.trimmedBillingPlatform, rail.caseInsensitiveCompare(rf) == .orderedSame else { return false }
+                }
+                return true
+            }
             let grants = state.activeCreditGrants.filter {
-                $0.grantedAt <= end && (since == nil || $0.grantedAt >= since!) && (accountID == nil || $0.accountID == accountID)
+                $0.grantedAt <= end && (since == nil || $0.grantedAt >= since!) && matchesMeta($0.accountID)
             }
             let includeVoided = try boolean(arguments, "include_voided", default: false)
             let voidedList: [PaymentDetail]? = includeVoided ? state.payments.filter {
-                $0.isVoided && $0.paidAt <= end && (since == nil || $0.paidAt >= since!) && (accountID == nil || $0.accountID == accountID)
+                $0.isVoided && $0.paidAt <= end && (since == nil || $0.paidAt >= since!) && matchesMeta($0.accountID)
             }.sorted { $0.paidAt > $1.paidAt }.map { PaymentDetail($0, state: state) } : nil
             return try encoder.encode(BreakdownPage(
                 breakdown: result, totalEntries: count, offset: offset, hasMore: offset + result.entries.count < count,

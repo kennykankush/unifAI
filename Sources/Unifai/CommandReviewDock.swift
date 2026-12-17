@@ -576,6 +576,7 @@ struct CommandReviewDock: View {
         case .importReceiptBatch: return "doc.text.fill"
         case .updateSettings: return "slider.horizontal.3"
         case .requestRefresh: return "arrow.clockwise"
+        case .linkMCPPurchase: return "puzzlepiece.extension.fill"
         case .changeSet: return "square.stack.3d.up.fill"
         }
     }

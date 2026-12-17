@@ -192,6 +192,7 @@ public enum AgentReport {
         public var observedAt: Date?
         public var stale: Bool
         public var lastError: String?
+        public var activeIncident: String? = nil
     }
 
     public struct Headroom: Codable, Equatable {
@@ -211,8 +212,34 @@ public enum AgentReport {
         return "in \(Int((hours / 24).rounded())) days"
     }
 
+    /// Maps integration IDs to their newest unresolved status-page incident within the last 24 hours.
+    private static func activeIncidents(in state: PersistentState, now: Date) -> [String: TimelineEvent] {
+        let cutoff = now.addingTimeInterval(-24 * 3600)
+        let activeStatusEvents = (state.events ?? [])
+            .filter { $0.kind == .status && $0.important && $0.date >= cutoff && $0.date <= now.addingTimeInterval(300) }
+            .sorted { $0.date > $1.date }
+        guard !activeStatusEvents.isEmpty else { return [:] }
+        var map: [String: TimelineEvent] = [:]
+        for feed in StatusFeed.all {
+            for event in activeStatusEvents {
+                let matchesFeed = event.id.hasPrefix("status-\(feed.id)-")
+                    || event.sourceName.caseInsensitiveCompare("\(feed.name) status") == .orderedSame
+                guard matchesFeed else { continue }
+                let haystack = (event.title + " " + event.detail).lowercased()
+                for integrationID in feed.integrations {
+                    if let keywords = feed.keywords[integrationID], !keywords.isEmpty {
+                        guard keywords.contains(where: { haystack.contains($0) }) else { continue }
+                    }
+                    if map[integrationID] == nil { map[integrationID] = event }
+                }
+            }
+        }
+        return map
+    }
+
     /// Where there is capacity to spend right now, for an agent choosing a provider for heavy work.
     public static func headroom(_ state: PersistentState, now: Date = .now, rates: RateTable? = nil) -> Headroom {
+        let incidentsByIntegration = activeIncidents(in: state, now: now)
         var scored: [(Double, HeadroomItem)] = []
         for account in state.accounts where account.mode == .live {
             guard let snapshot = account.snapshot else { continue }
@@ -262,18 +289,36 @@ public enum AgentReport {
                     spentThisMonth: snapshot.reportedConsumption.map(Amount.init), observedAt: snapshot.observedAt, stale: stale, lastError: account.lastError)))
             }
         }
-        for index in scored.indices where scored[index].1.stale || scored[index].1.lastError != nil {
-            scored[index].0 = -1
-            scored[index].1.usableNow = false
-            scored[index].1.summary = "Refresh needed; last reading: " + scored[index].1.summary
+        for index in scored.indices {
+            if let incident = incidentsByIntegration[scored[index].1.providerID] {
+                let summaryText = incident.detail.isEmpty ? incident.title : "\(incident.title) — \(incident.detail)"
+                scored[index].1.activeIncident = summaryText
+                let lower = summaryText.lowercased()
+                let isOutage = lower.contains("major outage") || lower.contains("partial outage") || lower.contains("outage")
+                if isOutage {
+                    scored[index].1.usableNow = false
+                    scored[index].0 = min(scored[index].0, -0.5)
+                } else {
+                    scored[index].0 -= 2.2
+                }
+                scored[index].1.summary = "Active incident (\(incident.title)); " + scored[index].1.summary
+            }
+            if scored[index].1.stale || scored[index].1.lastError != nil {
+                scored[index].0 = -1
+                scored[index].1.usableNow = false
+                scored[index].1.summary = "Refresh needed; last reading: " + scored[index].1.summary
+            }
         }
         let ranked = scored.sorted { $0.0 == $1.0 ? $0.1.accountID < $1.1.accountID : $0.0 > $1.0 }.map(\.1)
         let measured = Set(ranked.map(\.accountID))
         let unmeasured = state.accounts.filter { !measured.contains($0.id.uuidString) }.map { accountName(state, $0.id) ?? $0.label }
         let budget = overview(state, now: now, rates: rates).budget
         var recommendation: String
-        if let best = ranked.first(where: \.usableNow) {
+        let degradedProviders = Array(Set(ranked.filter { $0.activeIncident != nil }.map(\.provider))).sorted()
+        if let best = ranked.first(where: { $0.usableNow && $0.activeIncident == nil }) ?? ranked.first(where: \.usableNow) {
             recommendation = "Use \(best.provider) (\(best.label)) first: \(best.summary)."
+        } else if ranked.contains(where: { $0.activeIncident != nil && !$0.stale && $0.lastError == nil }) {
+            recommendation = "Available providers have active status incidents (\(degradedProviders.joined(separator: ", "))). Check provider status before running heavy work."
         } else if ranked.contains(where: { $0.stale || $0.lastError != nil }) {
             recommendation = "No fresh reading confirms available capacity. Refresh the affected wallets in Unifai."
         } else if let waiting = ranked.first {
@@ -281,9 +326,12 @@ public enum AgentReport {
         } else {
             recommendation = "No live wallets with readings. Connect or refresh accounts in the Unifai app."
         }
+        if !degradedProviders.isEmpty && !recommendation.contains("active status incidents") {
+            recommendation += " Avoid degraded provider(s): \(degradedProviders.joined(separator: ", ")) (active status incident)."
+        }
         if let budget, budget.percentUsed >= 100 { recommendation += " The monthly budget is used up; avoid pay-as-you-go." }
         return Headroom(generatedAt: now, recommendation: recommendation, ranked: ranked, budget: budget, unmeasuredAccounts: unmeasured,
-                        note: "Availability from saved readings, not a model-quality or task-compatibility recommendation. Stale or failed readings are not treated as usable now. Accounts without measurable capacity are listed separately. Free resets are redeemed in the provider's own app.")
+                        note: "Availability from saved readings, not a model-quality or task-compatibility recommendation. Stale or failed readings are not treated as usable now. Active status-page incidents are checked for monitored feeds (OpenAI, Anthropic, Azure, DeepSeek); absence of an incident is not a live health probe. Accounts without measurable capacity are listed separately. Free resets are redeemed in the provider's own app.")
     }
 
     // MARK: Timeline

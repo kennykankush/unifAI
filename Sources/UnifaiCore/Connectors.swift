@@ -719,6 +719,7 @@ public struct NeonCostClient {
         let gb = Decimal(1_000_000_000)
         var lines: [String: Decimal] = [:]
         var perDay: [String: Decimal] = [:]
+        var byServiceDay: [String: [String: Decimal]] = [:]
         var plans = Set<String>()
         var projects = 0
         for project in pages.flatMap(\.projects) {
@@ -743,7 +744,12 @@ public struct NeonCostClient {
                         ("Extra branches", max(0, (value["extra_branches_month"] ?? 0) - freeBranchHours) / 744 * Decimal(string: "1.50")!)
                     ]
                     let day = String(bucket.timeframe_start.prefix(10))
-                    for (name, cost) in costs where cost > 0 { lines[name, default: 0] += cost; perDay[day, default: 0] += cost }
+                    let validDay = day.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"#, options: .regularExpression) != nil
+                    for (name, cost) in costs where cost > 0 {
+                        lines[name, default: 0] += cost
+                        perDay[day, default: 0] += cost
+                        if validDay { byServiceDay[name, default: [:]][day, default: 0] += cost }
+                    }
                     publicBytes += value["public_network_transfer_bytes"] ?? 0
                 }
             }
@@ -754,10 +760,12 @@ public struct NeonCostClient {
         let services = lines.sorted { $0.value > $1.value }.map { CostLine(name: $0.key, cost: Money($0.value.rounded2, "USD")) }
         let plan = plans.count == 1 ? plans.first! : nil
         let owner = organization.map { " in \($0)" } ?? ""
+        let anomalies = CostSpikeWatch.detect(byCurrency: ["USD": byServiceDay], now: now)
         var snapshot = BalanceSnapshot(balances: [], details: services.prefix(3).map { BalanceDetail($0.name, $0.cost) },
                                        reportedConsumption: [Money(total.rounded2, "USD")], observedAt: now, source: source,
                                        coverage: "Estimated month-to-date cost for \(projects) project\(projects == 1 ? "" : "s")\(owner), from Neon's usage API priced at published \(plan?.capitalized ?? "plan") rates. Usage updates about every 15 minutes. Neon bills at the end of the month; taxes and credits are not included.",
-                                       plan: plan.map { "Neon \($0.capitalized)" }, consumptionPeriod: "This month")
+                                       plan: plan.map { "Neon \($0.capitalized)" }, consumptionPeriod: "This month",
+                                       anomalies: anomalies.isEmpty ? nil : anomalies)
         snapshot.services = services.isEmpty ? nil : services
         snapshot.dailyCosts = perDay.isEmpty ? nil : perDay.keys.sorted().map { DailyCost(day: $0, amount: perDay[$0]!.rounded2) }
         return snapshot
@@ -1007,10 +1015,7 @@ public struct AzureCostClient {
         let top = (services[primary] ?? [:]).sorted { $0.value > $1.value }.prefix(3)
             .map { BalanceDetail($0.key.isEmpty ? "Other" : $0.key, Money($0.value, primary)) }
         let count = Set(results.map(\.0)).count
-        let anomalies = daily.flatMap { code, byService in
-            let earliest = byService.values.flatMap(\.keys).min()
-            return byService.compactMap { name, days in spike(service: name, days: days, currency: code, now: now, earliest: earliest) }
-        }.sorted { $0.amount.amount > $1.amount.amount }
+        let anomalies = CostSpikeWatch.detect(byCurrency: daily, now: now)
         var snapshot = BalanceSnapshot(balances: [], details: Array(top), reportedConsumption: totals.keys.sorted().map { Money(totals[$0]!, $0) },
                                observedAt: now, source: source,
                                coverage: "Month-to-date actual cost from Azure Cost Management for \(count) enabled subscription\(count == 1 ? "" : "s"), read through the Azure CLI. Costs can lag by several hours and exclude credits, invoices and taxes.",
@@ -1030,22 +1035,9 @@ public struct AzureCostClient {
         return "\(text.prefix(4))-\(text.dropFirst(4).prefix(2))-\(text.dropFirst(6).prefix(2))"
     }
 
-    /// The most recent complete day (before today, within the last three days) against the median of the
-    /// seven days before it. A spike is at least double the usual and at least 1.00 more. A service that cost
-    /// nothing that week but at least 1.00 now is new spend, flagged only when the account has older history.
+    /// Delegates to shared `CostSpikeWatch.spike` for compatibility with direct Azure unit tests.
     static func spike(service: String, days: [String: Decimal], currency: String, now: Date, earliest: String?) -> CostAnomaly? {
-        let today = Self.day.string(from: now), recent = Self.day.string(from: now.addingTimeInterval(-3 * 86400))
-        guard let latest = days.keys.filter({ $0 < today }).max(), latest >= recent, let amount = days[latest], amount >= 1,
-              let latestDate = Self.day.date(from: latest) else { return nil }
-        let prior = (1...7).map { Self.day.string(from: latestDate.addingTimeInterval(-Double($0) * 86400)) }
-        let window = prior.map { days[$0] ?? 0 }.sorted()
-        let median = window[3]
-        if window.allSatisfy({ $0 == 0 }) {
-            guard let earliest, earliest <= prior.last! else { return nil }
-            return CostAnomaly(service: service, day: latest, amount: Money(amount.rounded2, currency), typical: Money(0, currency))
-        }
-        guard amount >= median * 2, amount - median >= 1 else { return nil }
-        return CostAnomaly(service: service, day: latest, amount: Money(amount.rounded2, currency), typical: Money(median.rounded2, currency))
+        CostSpikeWatch.spike(service: service, days: days, currency: currency, now: now, earliest: earliest)
     }
 }
 
@@ -1235,6 +1227,7 @@ public struct FireworksBillingClient {
         var totals: [String: Decimal] = [:]
         var services: [String: [String: Decimal]] = [:]
         var daily: [String: [String: Decimal]] = [:]
+        var dailyByService: [String: [String: [String: Decimal]]] = [:]
         for item in body.lineItems ?? [] {
             guard let cost = item.totalCost else { continue }
             let currency = (cost.currencyCode ?? "USD").uppercased()
@@ -1252,6 +1245,7 @@ public struct FireworksBillingClient {
                 let dayAmount = bucketCost.decimalAmount
                 guard !dayAmount.isNaN, dayAmount >= 0 else { throw ConnectorError.invalidResponse }
                 daily[currency, default: [:]][dayKey, default: 0] += dayAmount
+                dailyByService[currency, default: [:]][label, default: [:]][dayKey, default: 0] += dayAmount
             }
         }
         if totals.isEmpty { totals["USD"] = 0 }
@@ -1260,6 +1254,7 @@ public struct FireworksBillingClient {
             .sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }
             .map { CostLine(name: $0.key, cost: Money($0.value.rounded2, primary)) }
         let top = allServices.prefix(3).map { BalanceDetail($0.name, $0.cost) }
+        let anomalies = CostSpikeWatch.detect(byCurrency: dailyByService, now: now)
         var snapshot = BalanceSnapshot(
             balances: [],
             details: Array(top),
@@ -1267,7 +1262,8 @@ public struct FireworksBillingClient {
             observedAt: now,
             source: source,
             coverage: "Month-to-date billed summary from Fireworks AI (UTC). Invoices and settled payments remain separate until imported.",
-            consumptionPeriod: "This month"
+            consumptionPeriod: "This month",
+            anomalies: anomalies.isEmpty ? nil : anomalies
         )
         snapshot.services = allServices.isEmpty ? nil : allServices
         let dayMap = daily[primary] ?? [:]
@@ -1430,6 +1426,7 @@ public struct TogetherBillingClient {
         var promoCovered: Decimal = 0
         var byProduct: [String: Decimal] = [:]
         var byDay: [String: Decimal] = [:]
+        var byProductDay: [String: [String: Decimal]] = [:]
 
         for data in pages {
             let page: Page
@@ -1454,7 +1451,10 @@ public struct TogetherBillingClient {
                     let name = item.product_name?.trimmingCharacters(in: .whitespacesAndNewlines)
                     let product = (name?.isEmpty == false) ? name! : "Inference"
                     byProduct[product, default: 0] += amount
-                    if validDay { byDay[dayKey, default: 0] += amount }
+                    if validDay {
+                        byDay[dayKey, default: 0] += amount
+                        byProductDay[product, default: [:]][dayKey, default: 0] += amount
+                    }
                     switch item.applied_credit?.type?.uppercased() {
                     case "PREPAID": prepaidCovered += amount
                     case "CREDIT": promoCovered += amount
@@ -1472,6 +1472,7 @@ public struct TogetherBillingClient {
         if promoCovered > 0 { details.append(BalanceDetail("Covered by promo credits", Money(promoCovered.rounded2, currency))) }
         if details.isEmpty { details = Array(services.prefix(3).map { BalanceDetail($0.name, $0.cost) }) }
 
+        let anomalies = CostSpikeWatch.detect(byCurrency: [currency: byProductDay], now: now)
         var snapshot = BalanceSnapshot(
             balances: [],
             details: details,
@@ -1479,7 +1480,8 @@ public struct TogetherBillingClient {
             observedAt: now,
             source: source,
             coverage: "Month-to-date usage from Together AI billing API (UTC). Settled invoices and credit top-ups remain separate until imported.",
-            consumptionPeriod: "This month"
+            consumptionPeriod: "This month",
+            anomalies: anomalies.isEmpty ? nil : anomalies
         )
         snapshot.services = services.isEmpty ? nil : services
         snapshot.dailyCosts = byDay.isEmpty ? nil : byDay.keys.sorted().map { DailyCost(day: $0, amount: byDay[$0]!.rounded2) }

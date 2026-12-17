@@ -236,3 +236,47 @@ public enum TopUpWatch {
         return [record]
     }
 }
+
+/// General daily cost-spike detector shared across cloud and metered inference connectors
+/// (Azure, Neon, Fireworks, Together, GitHub billing, Cloudflare).
+/// Compares the most recent complete UTC day (within the last 3 days) against the median of the
+/// 7 days before it: flags spend that is >= 2x the usual median AND >= 1.00 higher, or new spend
+/// >= 1.00 when the account already has earlier daily history.
+public enum CostSpikeWatch {
+    private static func utcDayFormatter() -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyy-MM-dd"
+        formatter.isLenient = false
+        return formatter
+    }
+
+    public static func spike(service: String, days: [String: Decimal], currency: String, now: Date = .now, earliest: String?) -> CostAnomaly? {
+        let formatter = utcDayFormatter()
+        let today = formatter.string(from: now)
+        let recent = formatter.string(from: now.addingTimeInterval(-3 * 86400))
+        guard let latest = days.keys.filter({ $0 < today }).max(), latest >= recent,
+              let amount = days[latest], amount >= 1,
+              let latestDate = formatter.date(from: latest) else { return nil }
+        let prior = (1...7).map { formatter.string(from: latestDate.addingTimeInterval(-Double($0) * 86400)) }
+        let window = prior.map { days[$0] ?? 0 }.sorted()
+        let median = window[3]
+        if window.allSatisfy({ $0 == 0 }) {
+            guard let earliest, earliest <= prior.last! else { return nil }
+            return CostAnomaly(service: service, day: latest, amount: Money(amount.rounded2, currency), typical: Money(0, currency))
+        }
+        guard amount >= median * 2, amount - median >= 1 else { return nil }
+        return CostAnomaly(service: service, day: latest, amount: Money(amount.rounded2, currency), typical: Money(median.rounded2, currency))
+    }
+
+    /// Evaluates `[currency: [service: [yyyy-MM-dd: amount]]]` and returns detected anomalies, largest first.
+    public static func detect(byCurrency daily: [String: [String: [String: Decimal]]], now: Date = .now) -> [CostAnomaly] {
+        daily.flatMap { code, byService -> [CostAnomaly] in
+            let earliest = byService.values.flatMap(\.keys).min()
+            return byService.compactMap { name, days in
+                spike(service: name, days: days, currency: code, now: now, earliest: earliest)
+            }
+        }.sorted { $0.amount.amount == $1.amount.amount ? $0.service < $1.service : $0.amount.amount > $1.amount.amount }
+    }
+}

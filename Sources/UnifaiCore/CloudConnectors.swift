@@ -138,22 +138,31 @@ public struct GitHubBillingClient {
         let report: Report = try await api.get("/\(organization ? "organizations" : "users")/\(key.scope)/settings/billing/usage", token: key.token,
             query: [.init(name: "year", value: String(year)), .init(name: "month", value: String(month))])
         var lines: [CostLine] = [], meters: [ProviderUsage.Meter] = [], resources: [String: [CostLine]] = [:]
+        var byDay: [String: Decimal] = [:], byServiceDay: [String: [String: Decimal]] = [:]
         for row in report.usageItems {
             guard row.date.hasPrefix(period + "-"), !row.product.isEmpty, !row.sku.isEmpty, !row.unitType.isEmpty else { throw ConnectorError.invalidResponse }
             let cost = try CloudReadAPI.valid(row.netAmount), quantity = try CloudReadAPI.valid(row.quantity)
             let name = "\(row.product) · \(row.sku)"
             let line = CostLine(name: name, cost: Money(cost, "USD")); lines.append(line)
+            let dayKey = String(row.date.prefix(10))
+            if dayKey.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"#, options: .regularExpression) != nil, cost > 0 {
+                byDay[dayKey, default: 0] += cost
+                byServiceDay[name, default: [:]][dayKey, default: 0] += cost
+            }
             meters.append(.init(name: name, quantity: quantity, unit: row.unitType))
             let repo = row.repositoryName.flatMap { $0.isEmpty ? nil : $0 } ?? "Unattributed"
             resources[repo, default: []].append(line)
             meters.append(.init(name: name, quantity: quantity, unit: row.unitType, resourceID: repo))
         }
         let note = "Net metered usage returned by GitHub's enhanced billing API. Fixed subscriptions, invoices and payments are not included. Organization-paid usage is separate from personal usage. Empty reports mean no returned rows, not proof of a free account."
-        var snapshot = BalanceSnapshot(balances: [], observedAt: now, source: URL(string: "https://github.com/settings/billing")!, coverage: note)
+        let anomalies = CostSpikeWatch.detect(byCurrency: ["USD": byServiceDay], now: now)
+        var snapshot = BalanceSnapshot(balances: [], observedAt: now, source: URL(string: "https://github.com/settings/billing")!, coverage: note,
+                                       anomalies: anomalies.isEmpty ? nil : anomalies)
         snapshot.providerScope = "github:\(organization ? "org" : "user"):\(key.scope.lowercased())"
         snapshot.providerUsage = ProviderUsage(period: "\(period) · UTC", costLabel: "Net metered usage", costs: CloudReadAPI.totals(lines),
             meters: CloudReadAPI.meters(meters), note: note + " Kept separate from payment totals.")
         snapshot.services = CloudReadAPI.aggregate(lines)
+        snapshot.dailyCosts = byDay.isEmpty ? nil : byDay.keys.sorted().map { DailyCost(day: $0, amount: byDay[$0]!.rounded2) }
         snapshot.resources = resources.keys.sorted().map { repo in
             let items = resources[repo]!
             var resource = CloudResource(id: repo, name: repo, type: "github/repository", group: key.scope, location: nil,
@@ -187,6 +196,8 @@ public struct CloudflareUsageClient {
         guard report.success else { throw ValidationError.message("Cloudflare could not return billable usage. Check Billing Read access and Pay-as-you-go eligibility.") }
         var lines: [CostLine] = [], meters: [ProviderUsage.Meter] = [], zones: [String: [CostLine]] = [:], names: [String: String] = [:]
         var periods = Set<String>()
+        var dailyByCurrency: [String: [String: Decimal]] = [:]
+        var dailyByService: [String: [String: [String: Decimal]]] = [:]
         for row in report.result {
             guard Money.validCurrency(row.BillingCurrency), !row.ServiceName.isEmpty,
                   row.BillingAccountId == nil || row.BillingAccountId?.lowercased() == key.scope.lowercased(),
@@ -194,8 +205,14 @@ public struct CloudflareUsageClient {
                   let start = CloudReadAPI.date(row.ChargePeriodStart), let end = CloudReadAPI.date(row.ChargePeriodEnd), start <= end else { throw ConnectorError.invalidResponse }
             periods.insert(String(row.BillingPeriodStart.prefix(10)))
             // Sum period charges only. Summing cumulative fields would double-count days.
-            let line = CostLine(name: row.ServiceName, cost: Money(try CloudReadAPI.valid(row.ContractedCost), row.BillingCurrency))
+            let costAmount = try CloudReadAPI.valid(row.ContractedCost)
+            let line = CostLine(name: row.ServiceName, cost: Money(costAmount, row.BillingCurrency))
             lines.append(line)
+            let dayKey = String(row.ChargePeriodStart.prefix(10))
+            if dayKey.range(of: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}$"#, options: .regularExpression) != nil, costAmount > 0 {
+                dailyByCurrency[row.BillingCurrency, default: [:]][dayKey, default: 0] += costAmount
+                dailyByService[row.BillingCurrency, default: [:]][row.ServiceName, default: [:]][dayKey, default: 0] += costAmount
+            }
             let quantity = try CloudReadAPI.valid(row.ConsumedQuantity)
             let unit = row.ConsumedUnit.isEmpty ? "provider units" : row.ConsumedUnit
             meters.append(.init(name: row.ServiceName, quantity: quantity, unit: unit))
@@ -206,10 +223,16 @@ public struct CloudflareUsageClient {
         }
         let period = periods.isEmpty ? "Current billing cycle · no rows returned" : "Billing period starts: " + periods.sorted().joined(separator: ", ")
         let note = "Pay-as-you-go metered charges from Cloudflare, updated daily. Fixed plan subscriptions and enterprise contracts are outside this report. Zone rows are billing attribution, not a full resource inventory. Amounts remain separate from payment totals."
-        var snapshot = BalanceSnapshot(balances: [], observedAt: now, source: URL(string: "https://dash.cloudflare.com/\(key.scope)/billing")!, coverage: note)
+        let anomalies = CostSpikeWatch.detect(byCurrency: dailyByService, now: now)
+        var snapshot = BalanceSnapshot(balances: [], observedAt: now, source: URL(string: "https://dash.cloudflare.com/\(key.scope)/billing")!, coverage: note,
+                                       anomalies: anomalies.isEmpty ? nil : anomalies)
         snapshot.providerScope = "cloudflare:\(key.scope.lowercased())"
-        snapshot.providerUsage = ProviderUsage(period: period, costLabel: "Metered charges", costs: CloudReadAPI.totals(lines), meters: CloudReadAPI.meters(meters), note: note)
+        let totals = CloudReadAPI.totals(lines)
+        snapshot.providerUsage = ProviderUsage(period: period, costLabel: "Metered charges", costs: totals, meters: CloudReadAPI.meters(meters), note: note)
         snapshot.services = CloudReadAPI.aggregate(lines)
+        if let primaryCurrency = totals.max(by: { $0.amount < $1.amount })?.currency, let dayMap = dailyByCurrency[primaryCurrency], !dayMap.isEmpty {
+            snapshot.dailyCosts = dayMap.keys.sorted().map { DailyCost(day: $0, amount: dayMap[$0]!.rounded2) }
+        }
         snapshot.resources = zones.keys.sorted().map { id in
             let items = zones[id]!, totals = CloudReadAPI.totals(items)
             var resource = CloudResource(id: id, name: names[id]!, type: "cloudflare/zone", group: "Billing attribution", location: nil,

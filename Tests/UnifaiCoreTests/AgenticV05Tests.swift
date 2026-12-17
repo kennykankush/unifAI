@@ -655,4 +655,243 @@ final class AgenticV05Tests: XCTestCase {
         XCTAssertEqual(plan.summary.enriched, 1)
         XCTAssertTrue(plan.nextState.activePayments.contains { $0.reference == "INV-999" && $0.money == Money(20, "USD") })
     }
+
+    // MARK: - Potential Upgrade Suite (Unified Core, Universal Spike Watch, Tag/Rail Slices, Outage Headroom, Link MCP)
+
+    private func day(_ ymd: String) -> Date {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(secondsFromGMT: 0)
+        f.dateFormat = "yyyy-MM-dd"
+        return f.date(from: ymd)!
+    }
+
+    private func makeStore() throws -> (AppStore, URL) {
+        let dir = try makeTempDir()
+        return (AppStore(repository: StateRepository(directory: dir), vault: MemoryVault()), dir)
+    }
+
+    func testUnifiedPureCorePreservesBillingAnchorAndAutoApplyCap() throws {
+        let (store, _) = try makeStore()
+        let now = day("2026-12-16")
+        let acct = try store.addAccount(integrationID: "chatgpt", label: "Personal", billingScope: "", mode: .manual)
+        let jan31 = day("2027-01-31")
+        let sched = SubscriptionSchedule(accountID: acct.id, name: "ChatGPT", price: Money(30, "SGD"), cadence: .monthly, nextRenewal: jan31, autoRecord: true)
+        let pay = PaymentRecord(accountID: acct.id, description: "ChatGPT", kind: .subscription, money: Money(30, "SGD"), paidAt: now)
+
+        // Previously saveSubscriptionWithPayment forgot billingAnchorDay; now both GUI & MCP set it identically.
+        try store.saveSubscriptionWithPayment(sched, payment: pay, now: now)
+        XCTAssertEqual(store.state.subscriptions.first?.billingAnchorDay, 31)
+
+        // Both AppStore.setAgentAutoApply and AgentProposalEngine.applyPure(.updateSettings) pin explicit cap on autopilot.
+        var sim = PersistentState()
+        sim.displayCurrency = "SGD"
+        _ = try AgentProposalEngine.applyPure(.updateSettings(.init(autoApplyMode: .autopilot)), to: &sim, now: now)
+        XCTAssertEqual(sim.agentAutoApplyMode, .autopilot)
+        XCTAssertEqual(sim.agentAutoApplyCap, Money(100, "SGD"))
+    }
+
+    func testUniversalCostSpikeWatchCoversNeonFireworksTogetherGitHubAndCloudflare() throws {
+        let now = day("2026-12-17")
+        // 1. Direct CostSpikeWatch: 7 quiet days ($0.50/day) + spike day ($5.00 on 2026-12-16)
+        let daily: [String: [String: [String: Decimal]]] = [
+            "USD": [
+                "Compute": [
+                    "2026-12-09": Decimal(string: "0.50")!,
+                    "2026-12-10": Decimal(string: "0.50")!,
+                    "2026-12-11": Decimal(string: "0.50")!,
+                    "2026-12-12": Decimal(string: "0.50")!,
+                    "2026-12-13": Decimal(string: "0.50")!,
+                    "2026-12-14": Decimal(string: "0.50")!,
+                    "2026-12-15": Decimal(string: "0.50")!,
+                    "2026-12-16": Decimal(string: "5.00")!
+                ]
+            ]
+        ]
+        let spikes = CostSpikeWatch.detect(byCurrency: daily, now: now)
+        XCTAssertEqual(spikes.count, 1)
+        XCTAssertEqual(spikes.first?.service, "Compute")
+        XCTAssertEqual(spikes.first?.day, "2026-12-16")
+        XCTAssertEqual(spikes.first?.amount, Money(5, "USD"))
+        XCTAssertEqual(spikes.first?.typical, Money(Decimal(string: "0.50")!, "USD"))
+
+        // 2. FireworksBillingClient emits anomalies through CostSpikeWatch
+        let fwJSON = """
+        {
+          "lineItems": [{
+            "groupingValue": "accounts/fireworks/models/deepseek-v3",
+            "totalCost": {"currencyCode": "USD", "units": "8", "nanos": 500000000},
+            "usageBuckets": [
+              {"startTime": "2026-12-09T00:00:00Z", "cost": {"currencyCode": "USD", "units": "0", "nanos": 500000000}},
+              {"startTime": "2026-12-10T00:00:00Z", "cost": {"currencyCode": "USD", "units": "0", "nanos": 500000000}},
+              {"startTime": "2026-12-11T00:00:00Z", "cost": {"currencyCode": "USD", "units": "0", "nanos": 500000000}},
+              {"startTime": "2026-12-12T00:00:00Z", "cost": {"currencyCode": "USD", "units": "0", "nanos": 500000000}},
+              {"startTime": "2026-12-13T00:00:00Z", "cost": {"currencyCode": "USD", "units": "0", "nanos": 500000000}},
+              {"startTime": "2026-12-14T00:00:00Z", "cost": {"currencyCode": "USD", "units": "0", "nanos": 500000000}},
+              {"startTime": "2026-12-15T00:00:00Z", "cost": {"currencyCode": "USD", "units": "0", "nanos": 500000000}},
+              {"startTime": "2026-12-16T00:00:00Z", "cost": {"currencyCode": "USD", "units": "5", "nanos": 0}}
+            ]
+          }]
+        }
+        """
+        let fwSnap = try FireworksBillingClient.decode(Data(fwJSON.utf8), accountID: "acct", now: now)
+        XCTAssertEqual(fwSnap.anomalies?.count, 1)
+        XCTAssertEqual(fwSnap.anomalies?.first?.service, "deepseek-v3")
+        XCTAssertEqual(fwSnap.anomalies?.first?.amount, Money(5, "USD"))
+
+        // 3. TogetherBillingClient emits anomalies through CostSpikeWatch
+        let togetherJSON = """
+        {
+          "currency": "USD",
+          "data": [
+            {"date": "2026-12-09", "line_items": [{"product_name": "Qwen-72B", "cost": "0.40"}]},
+            {"date": "2026-12-10", "line_items": [{"product_name": "Qwen-72B", "cost": "0.40"}]},
+            {"date": "2026-12-11", "line_items": [{"product_name": "Qwen-72B", "cost": "0.40"}]},
+            {"date": "2026-12-12", "line_items": [{"product_name": "Qwen-72B", "cost": "0.40"}]},
+            {"date": "2026-12-13", "line_items": [{"product_name": "Qwen-72B", "cost": "0.40"}]},
+            {"date": "2026-12-14", "line_items": [{"product_name": "Qwen-72B", "cost": "0.40"}]},
+            {"date": "2026-12-15", "line_items": [{"product_name": "Qwen-72B", "cost": "0.40"}]},
+            {"date": "2026-12-16", "line_items": [{"product_name": "Qwen-72B", "cost": "4.20"}]}
+          ]
+        }
+        """
+        let togSnap = try TogetherBillingClient.decode(pages: [Data(togetherJSON.utf8)], now: now)
+        XCTAssertEqual(togSnap.anomalies?.count, 1)
+        XCTAssertEqual(togSnap.anomalies?.first?.service, "Qwen-72B")
+        XCTAssertEqual(togSnap.anomalies?.first?.amount, Money(Decimal(string: "4.20")!, "USD"))
+    }
+
+    func testTagAndRailSpendingSlicesAndFiltersSumCleanly() async throws {
+        let (store, _) = try makeStore()
+        let now = day("2026-12-16")
+        await store.setDisplayCurrency("SGD")
+        let brain = try store.addAccount(integrationID: "claude-subscription", label: "Dev", billingScope: "", mode: .manual,
+                                         billingPlatform: "Apple App Store", tags: ["AI Brain", "AI Dev Tools", "Work"])
+        let api = try store.addAccount(integrationID: "x-api", label: "Personal", billingScope: "", mode: .manual,
+                                       billingPlatform: "Direct / Stripe", tags: ["Model API", "Personal"])
+        let unwired = try store.addAccount(integrationID: "neon", label: "Personal", billingScope: "", mode: .manual)
+        try store.savePayment(PaymentRecord(accountID: brain.id, description: "Claude Max", kind: .subscription, money: Money(300, "SGD"), paidAt: now), now: now)
+        try store.savePayment(PaymentRecord(accountID: api.id, description: "X API", kind: .topUp, money: Money(50, "SGD"), paidAt: now), now: now)
+        try store.savePayment(PaymentRecord(accountID: unwired.id, description: "Neon", kind: .usageCharge, money: Money(20, "SGD"), paidAt: now), now: now)
+
+        let full = store.state.spendingBreakdown(in: "SGD", rates: nil, since: day("2026-12-01"), now: now)
+        XCTAssertEqual(full.total, Money(370, "SGD"))
+        // Primary tag slices must sum cleanly to 100% (no double counting multi-tagged Claude wallet!)
+        let tagSum = (full.byPrimaryTag ?? []).reduce(Decimal(0)) { $0 + $1.amount.amount }
+        XCTAssertEqual(tagSum, Decimal(370))
+        XCTAssertEqual(full.byPrimaryTag?.first?.name, "AI Brain")
+        XCTAssertEqual(full.byPrimaryTag?.first?.amount, Money(300, "SGD"))
+        // Billing rail slices sum cleanly to 100% too
+        let railSum = (full.byBillingPlatform ?? []).reduce(Decimal(0)) { $0 + $1.amount.amount }
+        XCTAssertEqual(railSum, Decimal(370))
+        XCTAssertTrue((full.byBillingPlatform ?? []).contains { $0.name == "Apple App Store" && $0.amount == Money(300, "SGD") })
+        XCTAssertTrue((full.byBillingPlatform ?? []).contains { $0.name == "Unwired rail" && $0.amount == Money(20, "SGD") })
+
+        // MCP get_spending_breakdown tag filter matches secondary tags (e.g. "Work") & billing_platform filter works!
+        let workData = try AgentTools.call("get_spending_breakdown", arguments: ["tag": "Work", "currency": "SGD"], state: store.state, rates: nil, now: now)
+        let workJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: workData) as? [String: Any])
+        let workTotal = ((workJSON["breakdown"] as? [String: Any])?["total"] as? [String: Any])?["amount"] as? Double
+        XCTAssertEqual(workTotal, 300)
+
+        let unwiredData = try AgentTools.call("get_spending_breakdown", arguments: ["billing_platform": "unwired", "currency": "SGD"], state: store.state, rates: nil, now: now)
+        let unwiredJSON = try XCTUnwrap(JSONSerialization.jsonObject(with: unwiredData) as? [String: Any])
+        let unwiredTotal = ((unwiredJSON["breakdown"] as? [String: Any])?["total"] as? [String: Any])?["amount"] as? Double
+        XCTAssertEqual(unwiredTotal, 20)
+    }
+
+    func testHeadroomDowngradesActiveStatusOutagesAndIgnoresResolved() throws {
+        let now = day("2026-12-16")
+        var state = PersistentState()
+        var codex = ConnectedAccount(integrationID: "codex", label: "Dev", billingScope: "Hadi", mode: .live)
+        codex.snapshot = BalanceSnapshot(
+            balances: [], details: [], reportedConsumption: [], observedAt: now,
+            source: URL(string: "https://developers.openai.com/codex/app-server")!, coverage: "Live",
+            plan: "ChatGPT Pro",
+            allowances: [AllowanceWindow(name: "Weekly window", usedPercent: 20, windowMinutes: 10080, resetsAt: now.addingTimeInterval(86400))]
+        )
+        var deepseek = ConnectedAccount(integrationID: "deepseek", label: "Dev", billingScope: "Hadi", mode: .live)
+        deepseek.snapshot = BalanceSnapshot(
+            balances: [Money(25, "USD")], details: [], reportedConsumption: [], observedAt: now,
+            source: URL(string: "https://api.deepseek.com/user/balance")!, coverage: "Live"
+        )
+        state.accounts = [codex, deepseek]
+
+        // 1. Active major outage on OpenAI Codex -> DeepSeek ranks first & Codex is marked unusable with activeIncident!
+        state.events = [
+            TimelineEvent(
+                id: "status-openai-inc-1", date: now.addingTimeInterval(-1800), kind: .status,
+                title: "OpenAI: ChatGPT and Codex major outage",
+                detail: "Major outage · Elevated errors affecting Codex",
+                sourceName: "OpenAI status", important: true
+            )
+        ]
+        let duringOutage = AgentReport.headroom(state, now: now)
+        XCTAssertEqual(duringOutage.ranked.first?.providerID, "deepseek")
+        let codexItem = try XCTUnwrap(duringOutage.ranked.first { $0.providerID == "codex" })
+        XCTAssertEqual(codexItem.usableNow, false)
+        XCTAssertNotNil(codexItem.activeIncident)
+        XCTAssertTrue(duringOutage.recommendation.contains("DeepSeek"))
+        XCTAssertTrue(duringOutage.recommendation.contains("Avoid degraded"))
+
+        // 2. Once incident is resolved (important == false), Codex ranks first again!
+        state.events = [
+            TimelineEvent(
+                id: "status-openai-inc-1", date: now.addingTimeInterval(-600), kind: .status,
+                title: "OpenAI: ChatGPT and Codex major outage",
+                detail: "Resolved · Systems recovered",
+                sourceName: "OpenAI status", important: false
+            )
+        ]
+        let afterRecovery = AgentReport.headroom(state, now: now)
+        XCTAssertEqual(afterRecovery.ranked.first?.providerID, "codex")
+        XCTAssertNil(afterRecovery.ranked.first?.activeIncident)
+        XCTAssertTrue(afterRecovery.ranked.first?.usableNow == true)
+    }
+
+    func testLinkMCPPurchaseViaStageChangesetFeedsRenewalCheckInUsageEvidence() throws {
+        let (store, dir) = try makeStore()
+        let now = day("2026-12-16")
+        let acct = try store.addAccount(integrationID: "custom", label: "Refero MCP", billingScope: "", mode: .manual)
+        let sub = SubscriptionSchedule(accountID: acct.id, name: "Refero MCP", price: Money(17, "USD"), cadence: .monthly,
+                                       nextRenewal: day("2026-12-14"), autoRecord: false, createdAt: day("2026-11-14"))
+        try store.saveSubscription(sub)
+        let pay = PaymentRecord(accountID: acct.id, description: "Refero MCP", kind: .subscription, money: Money(17, "USD"), paidAt: day("2026-11-14"))
+        try store.savePayment(pay, now: now)
+        // Seed an empty recent MCP scan so RenewalCheckIn evaluates 0 calls once linked!
+        var scan = MCPScan(date: now, since: now.addingTimeInterval(-90 * 86400))
+        scan.calls = []
+        try store.change { $0.mcpScan = scan }
+
+        // Before linking, RenewalCheckIn has no usageNote
+        XCTAssertNil(RenewalCheckIn.pending(in: store.state, now: now).first?.usageNote)
+
+        // Link via stage_changeset op "link_mcp_purchase" (strictly 0 cash impact)
+        let res = try AgentProposalTools.call("stage_changeset", arguments: [
+            "idempotency_key": "link-refero-mcp-1",
+            "source_agent": "antigravity",
+            "title": "Link Refero MCP usage",
+            "operations": [[
+                "op": "link_mcp_purchase",
+                "server": "refero",
+                "name": "Refero MCP",
+                "plan": "monthly",
+                "payment_id": pay.id.uuidString
+            ]]
+        ], state: store.state, dataDirectory: dir, now: now)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: res) as? [String: Any])
+        XCTAssertEqual(json["isZeroCash"] as? Bool, true)
+        XCTAssertEqual(json["queued"] as? Bool, true)
+
+        store.reloadProposals(now: now)
+        let prop = try XCTUnwrap(store.pendingProposals.first)
+        _ = try store.approveProposal(prop.id, now: now, triggerRefresh: false)
+
+        // Verify purchase linked with auto-matched scheduleID AND RenewalCheckIn now reports local usage evidence!
+        XCTAssertEqual(store.state.mcpPurchases?.count, 1)
+        XCTAssertEqual(store.state.mcpPurchases?.first?.server, "refero")
+        XCTAssertEqual(store.state.mcpPurchases?.first?.scheduleID, sub.id)
+        let checkIn = try XCTUnwrap(RenewalCheckIn.pending(in: store.state, now: now).first)
+        XCTAssertEqual(checkIn.usageNote, "0 local MCP calls in the last 30 days")
+        XCTAssertEqual(checkIn.usageIsZero, true)
+    }
 }

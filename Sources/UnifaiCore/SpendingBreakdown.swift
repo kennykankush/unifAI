@@ -32,6 +32,8 @@ public struct SpendingBreakdown: Codable, Equatable {
         public var verificationState: PaymentVerificationState? = nil
         public var needsReceiptVerification: Bool? = nil
         public var changeGroupID: UUID? = nil
+        public var primaryTag: String? = nil
+        public var billingPlatform: String? = nil
     }
     public struct Subtotal: Codable, Identifiable, Equatable {
         public var id: String
@@ -50,21 +52,57 @@ public struct SpendingBreakdown: Codable, Equatable {
     public var complete: Bool
     public var entries: [Entry]
     public var byAccount: [Subtotal]
+    public var byPrimaryTag: [Subtotal]? = nil
+    public var byBillingPlatform: [Subtotal]? = nil
     public var notes: [String]
 }
 
 public extension PersistentState {
     func spendingBreakdown(in currency: String, rates: RateTable?, since: Date? = nil, through: Date? = nil,
-                           includeAccruing: Bool = true, accountID: UUID? = nil, now: Date = .now) -> SpendingBreakdown {
+                           includeAccruing: Bool = true, accountID: UUID? = nil,
+                           tag: String? = nil, billingPlatform: String? = nil, now: Date = .now) -> SpendingBreakdown {
         let target = currency.uppercased()
         let end = min(through ?? now, now)
         let monthStart = Calendar.current.dateInterval(of: .month, for: now)?.start ?? now
+        let tagFilter = tag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeTagFilter = (tagFilter?.isEmpty == false) ? tagFilter : nil
+        let railFilter = billingPlatform?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeRailFilter = (railFilter?.isEmpty == false) ? railFilter : nil
+        let accountMap = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
+
+        func matchesAccountFilters(_ acctID: UUID?) -> Bool {
+            if let accountID, acctID != accountID { return false }
+            let acct = acctID.flatMap { accountMap[$0] }
+            if let activeTagFilter {
+                guard let acct else {
+                    return activeTagFilter.caseInsensitiveCompare("unassigned") == .orderedSame
+                }
+                guard acct.effectiveTags.contains(where: { $0.caseInsensitiveCompare(activeTagFilter) == .orderedSame }) else {
+                    return false
+                }
+            }
+            if let activeRailFilter {
+                let lower = activeRailFilter.lowercased()
+                if lower == "unwired" || lower == "unwired rail" || lower == "none" {
+                    return acct != nil && acct?.trimmedBillingPlatform == nil
+                }
+                if lower == "unassigned" {
+                    return acct == nil
+                }
+                guard let rail = acct?.trimmedBillingPlatform,
+                      rail.caseInsensitiveCompare(activeRailFilter) == .orderedSame else {
+                    return false
+                }
+            }
+            return true
+        }
+
         var entries: [SpendingBreakdown.Entry] = []
         func append(id: String, accountID: UUID?, description: String, kind: String, status: SpendingBreakdown.Status,
                     date: Date, amount: Money, stale: Bool = false, error: String? = nil,
                     scheduleID: UUID? = nil, verificationState: PaymentVerificationState? = nil,
                     needsReceiptVerification: Bool? = nil, changeGroupID: UUID? = nil) {
-            let account = accounts.first { $0.id == accountID }
+            let account = accountID.flatMap { accountMap[$0] }
             let converted = amount.currency == target ? amount : rates?.convert(amount, to: target, on: date)
             var conversion: String?
             if amount.currency != target, let rates, converted != nil,
@@ -72,15 +110,18 @@ public extension PersistentState {
                 let reference = rates.referenceDays(from: amount.currency, to: target, on: date)
                 conversion = "1 \(amount.currency) = \(String(format: "%.6f", to / from)) \(target). ECB \(reference); approximate, rounded per entry."
             }
+            let primaryTag = account?.effectiveTags.first ?? (account == nil ? "Unassigned" : AccountTag.aiDevTools.rawValue)
+            let railName = account.map { $0.trimmedBillingPlatform ?? "Unwired rail" } ?? "Unassigned"
             entries.append(.init(id: id, accountID: accountID, providerID: account?.integrationID,
                                  account: account.map { "\(Catalogue.integration($0.integrationID)?.name ?? $0.integrationID) · \($0.label)" },
                                  description: description, kind: kind, status: status, date: date,
                                  original: amount, converted: converted, conversion: conversion, stale: stale, lastError: error,
                                  scheduleID: scheduleID, verificationState: verificationState,
-                                 needsReceiptVerification: needsReceiptVerification, changeGroupID: changeGroupID))
+                                 needsReceiptVerification: needsReceiptVerification, changeGroupID: changeGroupID,
+                                 primaryTag: primaryTag, billingPlatform: railName))
         }
         for payment in payments where !payment.isVoided && payment.paidAt <= end && (since == nil || payment.paidAt >= since!)
-            && (accountID == nil || payment.accountID == accountID) {
+            && matchesAccountFilters(payment.accountID) {
             let unresolvedLowerBound = payment.isUnresolvedLowerBoundDetection && payment.verificationState != .userVerifiedAmount
             let entryStatus: SpendingBreakdown.Status = (payment.estimated == true || unresolvedLowerBound)
                 ? .estimate
@@ -95,7 +136,7 @@ public extension PersistentState {
         }
         var notes = ["Confirmed, estimated and automatically recorded payments are shown separately. Refunds reduce the total. Voided payments, non-cash promo vouchers, future renewals and prepaid credit remaining are excluded."]
         let periodGrants = activeCreditGrants.filter {
-            $0.grantedAt <= end && (since == nil || $0.grantedAt >= since!) && (accountID == nil || $0.accountID == accountID)
+            $0.grantedAt <= end && (since == nil || $0.grantedAt >= since!) && matchesAccountFilters($0.accountID)
         }
         if !periodGrants.isEmpty {
             let grantSummary = Ledger.creditGrantTotals(periodGrants, since: since, through: end).map(\.plainText).joined(separator: ", ")
@@ -104,7 +145,7 @@ public extension PersistentState {
         // A current month-to-date snapshot cannot answer a historical or partial-month interval.
         let canIncludeAccruing = end >= now && (since == nil || since! <= monthStart)
         if includeAccruing && canIncludeAccruing {
-            for (account, amount) in accruingThisMonth(now: now) where accountID == nil || account.id == accountID {
+            for (account, amount) in accruingThisMonth(now: now) where matchesAccountFilters(account.id) {
                 let snapshot = account.snapshot!
                 append(id: "accruing-\(account.id)-\(amount.currency)", accountID: account.id,
                        description: "\(Catalogue.integration(account.integrationID)?.name ?? account.integrationID) usage this month",
@@ -135,12 +176,24 @@ public extension PersistentState {
         byAccount.sort { a, b in
             a.amount.amount == b.amount.amount ? a.id < b.id : a.amount.amount > b.amount.amount
         }
+        func sliceSubtotals(_ key: (SpendingBreakdown.Entry) -> String) -> [SpendingBreakdown.Subtotal] {
+            let grouped = Dictionary(grouping: entries, by: key)
+            return grouped.map { name, rows in
+                let sum = rows.compactMap(\.converted).reduce(Decimal(0)) { $0 + $1.amount }
+                return SpendingBreakdown.Subtotal(id: name, name: name, amount: Money(sum, target))
+            }.sorted { a, b in
+                a.amount.amount == b.amount.amount ? a.name < b.name : a.amount.amount > b.amount.amount
+            }
+        }
+        let byPrimaryTag = sliceSubtotals { $0.primaryTag ?? "Unassigned" }
+        let byBillingPlatform = sliceSubtotals { $0.billingPlatform ?? "Unassigned" }
         entries.sort { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }
         return SpendingBreakdown(generatedAt: now, since: since, through: end, currency: target,
                                  total: Money(entries.compactMap(\.converted).reduce(Decimal(0)) { $0 + $1.amount }, target),
                                  confirmedPayments: subtotal(.confirmed), estimatedPayments: subtotal(.estimate),
                                  automaticPayments: subtotal(.automatic), accruingUsage: subtotal(.accruing), complete: missing == 0,
-                                 entries: entries, byAccount: byAccount, notes: notes)
+                                 entries: entries, byAccount: byAccount,
+                                 byPrimaryTag: byPrimaryTag, byBillingPlatform: byBillingPlatform, notes: notes)
     }
 }
 
