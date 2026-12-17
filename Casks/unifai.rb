@@ -1,6 +1,6 @@
 cask "unifai" do
-  version "0.11.0"
-  sha256 "2bd8811973bd7f59a6918bb3ac4ff001ac2835e2749b8ff60c3acb31764999fa"
+  version "0.12.0"
+  sha256 "5fbce36d02ae5da589d4b530cfc62c27e7f29765d0dc675cf2f61700af6bd1a5"
 
   url "https://github.com/kennykankush/unifAI/releases/download/v#{version}/Unifai-#{version}.zip"
   name "Unifai"
